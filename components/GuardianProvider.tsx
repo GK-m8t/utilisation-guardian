@@ -16,10 +16,14 @@ import type {
   ExplainKind,
   Explanation,
   GuardianFacts,
+  LlmFallback,
+  LlmSource,
   PolicyVerdict,
   Scenario,
   ToolTrace,
 } from "@/lib/types";
+
+const STORAGE_KEY = "guardian-state";
 
 interface ActionResult {
   ok: boolean;
@@ -35,8 +39,10 @@ interface GuardianContextValue {
   lastVerdict: PolicyVerdict | null;
   /** entry of the most recent successful action in this session */
   justActed: ActionLogEntry | null;
-  /** provenance of the last LLM explanation shown */
-  lastSource: Explanation["source"] | null;
+  /** provenance of the last words shown (explanation or chat answer) */
+  lastSource: LlmSource | "canned" | null;
+  lastModel: string | null;
+  lastFallback: LlmFallback | null;
   autoActed: boolean;
   refresh: () => Promise<void>;
   explain: (kind: ExplainKind) => Promise<Explanation>;
@@ -54,12 +60,21 @@ interface GuardianContextValue {
     bankBalance?: number;
     safetyBuffer?: number;
     onboarded?: boolean;
+    skipped?: boolean;
+    bankConsent?: "granted" | "mock" | "declined";
   }) => Promise<void>;
   autopay: (intent: "arm" | "simulate-due-date", consent: boolean) => Promise<ActionResult>;
   resetDemo: () => Promise<void>;
   /** last chat turn's tool trace — surfaced on the case-study rail */
   lastChatTrace: ToolTrace[] | null;
-  reportChatTrace: (trace: ToolTrace[]) => void;
+  reportChat: (reply: {
+    trace: ToolTrace[];
+    source?: LlmSource | "canned";
+    model?: string;
+    fallback?: LlmFallback;
+  }) => void;
+  /** POST to an API route with the client-held state snapshot attached */
+  post: <T = Record<string, unknown>>(path: string, payload?: Record<string, unknown>) => Promise<T>;
   /** the consent bottom sheet — the only surface that moves money */
   sheet: SheetState;
   openSheet: (sheet: NonNullable<SheetState>) => void;
@@ -82,45 +97,97 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [lastVerdict, setLastVerdict] = useState<PolicyVerdict | null>(null);
   const [justActed, setJustActed] = useState<ActionLogEntry | null>(null);
-  const [lastSource, setLastSource] = useState<Explanation["source"] | null>(null);
+  const [lastSource, setLastSource] = useState<LlmSource | "canned" | null>(null);
+  const [lastModel, setLastModel] = useState<string | null>(null);
+  const [lastFallback, setLastFallback] = useState<LlmFallback | null>(null);
   const [autoActed, setAutoActed] = useState(false);
   const [lastChatTrace, setLastChatTrace] = useState<ToolTrace[] | null>(null);
   const [sheet, setSheet] = useState<SheetState>(null);
   const explainCache = useRef(new Map<string, Explanation>());
   const autoAttempted = useRef(false);
+  /** latest snapshot, readable synchronously by request helpers */
+  const stateRef = useRef<AppState | null>(null);
 
   const openSheet = useCallback((s: NonNullable<SheetState>) => setSheet(s), []);
   const closeSheet = useCallback(() => setSheet(null), []);
 
+  /**
+   * Adopt a server echo of the state. The browser is the source of truth
+   * (serverless instances share nothing), so each snapshot is persisted.
+   * Only snapshots at least as new as ours are applied — a slow read can
+   * never revert a write. `force` is for hydration and resets.
+   */
+  const apply = useCallback(
+    (data: { state?: AppState; facts?: GuardianFacts }, force = false) => {
+      if (!data?.state) return;
+      const current = stateRef.current;
+      if (!force && current && data.state.rev < current.rev) return;
+      stateRef.current = data.state;
+      setState(data.state);
+      if (data.facts) setFacts(data.facts);
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state));
+      } catch {}
+    },
+    []
+  );
+
+  const post = useCallback(
+    async <T,>(path: string, payload: Record<string, unknown> = {}, method = "POST"): Promise<T> => {
+      const res = await fetch(path, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, state: stateRef.current }),
+      });
+      const data = await res.json();
+      apply(data);
+      return data as T;
+    },
+    [apply]
+  );
+
   const refresh = useCallback(async () => {
-    const [s, f] = await Promise.all([
-      fetch("/api/state").then((r) => r.json()),
-      fetch("/api/guardian/evaluate", { method: "POST" }).then((r) => r.json()),
-    ]);
-    setState(s);
-    setFacts(f);
-    setLoading(false);
-  }, []);
+    await post("/api/guardian/evaluate");
+  }, [post]);
 
+  // Hydrate: the saved snapshot if there is one (validated server-side,
+  // re-seeded if stale), else a fresh seed. Nothing renders until this lands,
+  // so the onboarding gate never acts on a placeholder state.
   useEffect(() => {
-    // fetch-on-mount: state updates happen after the network await, not synchronously
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    refresh();
-  }, [refresh]);
+    let saved: AppState | null = null;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) saved = JSON.parse(raw);
+    } catch {}
+    (async () => {
+      try {
+        const res = saved
+          ? await fetch("/api/guardian/evaluate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ state: saved }),
+            })
+          : await fetch("/api/state");
+        apply(await res.json(), true);
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [apply]);
 
-  const explain = useCallback(async (kind: ExplainKind): Promise<Explanation> => {
-    const cached = explainCache.current.get(kind);
-    if (cached) return cached;
-    const res = await fetch("/api/guardian/explain", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind }),
-    });
-    const explanation: Explanation = await res.json();
-    explainCache.current.set(kind, explanation);
-    setLastSource(explanation.source);
-    return explanation;
-  }, []);
+  const explain = useCallback(
+    async (kind: ExplainKind): Promise<Explanation> => {
+      const cached = explainCache.current.get(kind);
+      if (cached) return cached;
+      const explanation = await post<Explanation>("/api/guardian/explain", { kind });
+      explainCache.current.set(kind, explanation);
+      setLastSource(explanation.source);
+      setLastModel(explanation.model ?? null);
+      setLastFallback(explanation.fallback ?? null);
+      return explanation;
+    },
+    [post]
+  );
 
   const paydown = useCallback(
     async (
@@ -128,40 +195,26 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       consent: boolean,
       initiator: "user" | "agent" = "user"
     ): Promise<ActionResult> => {
-      const res = await fetch("/api/actions/paydown", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ amount, consent, initiator }),
-      });
-      const data = await res.json();
+      const data = await post<ActionResult>("/api/actions/paydown", { amount, consent, initiator });
       setLastVerdict(data.verdict ?? null);
       if (data.ok) {
         explainCache.current.clear();
-        setJustActed(data.entry);
+        setJustActed(data.entry ?? null);
         if (initiator === "agent") setAutoActed(true);
-        await refresh();
       }
       return data;
     },
-    [refresh]
+    [post]
   );
 
   const limitIncrease = useCallback(
     async (consent: boolean): Promise<ActionResult> => {
-      const res = await fetch("/api/actions/limit-increase", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ consent }),
-      });
-      const data = await res.json();
+      const data = await post<ActionResult>("/api/actions/limit-increase", { consent });
       setLastVerdict(data.verdict ?? null);
-      if (data.ok) {
-        setJustActed(data.entry);
-        await refresh();
-      }
+      if (data.ok) setJustActed(data.entry ?? null);
       return data;
     },
-    [refresh]
+    [post]
   );
 
   const updateSettings = useCallback(
@@ -173,15 +226,18 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       bankBalance?: number;
       safetyBuffer?: number;
       onboarded?: boolean;
+      skipped?: boolean;
+      bankConsent?: "granted" | "mock" | "declined";
     }) => {
-      await fetch("/api/settings", {
+      const res = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
+        body: JSON.stringify({ ...patch, state: stateRef.current }),
       });
+      const data = await res.json();
       // settings change autonomy behaviour → allow the agent to re-evaluate
       autoAttempted.current = false;
-      if (patch.bankBalance !== undefined || patch.safetyBuffer !== undefined) {
+      if (patch.bankBalance !== undefined || patch.safetyBuffer !== undefined || patch.bankConsent) {
         // money inputs change every derived number → stale explanations out
         explainCache.current.clear();
       }
@@ -196,35 +252,39 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
           sessionStorage.removeItem("guardian-chat");
         } catch {}
       }
-      await refresh();
+      apply(data, Boolean(patch.scenario));
     },
-    [refresh]
+    [apply]
   );
 
   const autopay = useCallback(
     async (intent: "arm" | "simulate-due-date", consent: boolean): Promise<ActionResult> => {
-      const res = await fetch("/api/actions/autopay", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ intent, consent }),
-      });
-      const data = await res.json();
+      const data = await post<ActionResult>("/api/actions/autopay", { intent, consent });
       if (data.verdict) setLastVerdict(data.verdict);
-      if (data.ok) {
-        if (data.entry) setJustActed(data.entry);
-        await refresh();
-      }
+      if (data.ok && data.entry) setJustActed(data.entry);
       return data;
     },
-    [refresh]
+    [post]
   );
 
-  const reportChatTrace = useCallback((trace: ToolTrace[]) => {
-    setLastChatTrace(trace.length > 0 ? trace : null);
-  }, []);
+  const reportChat = useCallback(
+    (reply: { trace: ToolTrace[]; source?: LlmSource | "canned"; model?: string; fallback?: LlmFallback }) => {
+      setLastChatTrace(reply.trace.length > 0 ? reply.trace : null);
+      if (reply.source) {
+        setLastSource(reply.source);
+        setLastModel(reply.model ?? null);
+        setLastFallback(reply.fallback ?? null);
+      }
+    },
+    []
+  );
 
   const resetDemo = useCallback(async () => {
-    await fetch("/api/state", { method: "POST" });
+    const res = await fetch("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state: stateRef.current }),
+    });
     explainCache.current.clear();
     autoAttempted.current = false;
     setJustActed(null);
@@ -234,8 +294,8 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
     try {
       sessionStorage.removeItem("guardian-chat");
     } catch {}
-    await refresh();
-  }, [refresh]);
+    apply(await res.json(), true);
+  }, [apply]);
 
   // Autonomous mode: when the Guardian triggers and autonomy is granted, the
   // agent acts on its own — but only through the same policy gate as everyone
@@ -260,6 +320,8 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       lastVerdict,
       justActed,
       lastSource,
+      lastModel,
+      lastFallback,
       autoActed,
       refresh,
       explain,
@@ -269,7 +331,8 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       autopay,
       resetDemo,
       lastChatTrace,
-      reportChatTrace,
+      reportChat,
+      post,
       sheet,
       openSheet,
       closeSheet,
@@ -281,6 +344,8 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       lastVerdict,
       justActed,
       lastSource,
+      lastModel,
+      lastFallback,
       autoActed,
       refresh,
       explain,
@@ -290,7 +355,8 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       autopay,
       resetDemo,
       lastChatTrace,
-      reportChatTrace,
+      reportChat,
+      post,
       sheet,
       openSheet,
       closeSheet,

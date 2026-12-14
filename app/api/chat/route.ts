@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { runChat } from "@/lib/chatAgent";
 import { getState } from "@/lib/store";
+import { withState } from "@/lib/respond";
 import type { ChatMessage } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +12,11 @@ export const dynamic = "force-dynamic";
  * deterministic tools, not generated numbers.
  */
 export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({}));
+  return withState(req, (body) => handle(body));
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function handle(body: Record<string, any>) {
   const raw = Array.isArray(body?.messages) ? body.messages : [];
   const messages: ChatMessage[] = raw
     .filter(
@@ -35,5 +40,5 @@ export async function POST(req: NextRequest) {
   }
 
   const reply = await runChat(getState(), messages);
-  return NextResponse.json(reply);
+  return NextResponse.json(reply); // read-only: chat never mutates state
 }

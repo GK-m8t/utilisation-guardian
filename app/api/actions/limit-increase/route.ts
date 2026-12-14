@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
+import { respond, withState } from "@/lib/respond";
 import { checkPolicy } from "@/lib/policy";
 import { evaluate } from "@/lib/rulesEngine";
 import { appendLog, getState } from "@/lib/store";
@@ -13,7 +14,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The copy NEVER frames this as more room to spend — it lowers the ratio.
  */
 export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({}));
+  return withState(req, (body) => handle(body));
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function handle(body: Record<string, any>) {
   const consent = body?.consent === true;
 
   const state = getState();
@@ -25,7 +30,7 @@ export async function POST(req: NextRequest) {
       type: "policy-deny",
       note: `Blocked a limit-increase request — ${verdict.reason}`,
     });
-    return NextResponse.json({ ok: false, verdict }, { status: 403 });
+    return respond({ ok: false, verdict }, { status: 403 });
   }
 
   const facts = evaluate(state);
@@ -40,12 +45,10 @@ export async function POST(req: NextRequest) {
     note: `Requested a limit increase to ${inr(facts.limitIncrease.requestedLimit)} from ${facts.display.issuer}. If approved, the same spend reports as ${facts.display.utilisationAtNewLimit} instead of ${facts.display.utilisation}. This is not extra money to spend — it lowers your reported ratio. Most issuer increases don’t trigger a hard enquiry.`,
   });
 
-  return NextResponse.json({
+  return respond({
     ok: true,
     verdict,
     status: "submitted",
-    entry,
-    state,
-    facts: evaluate(state),
+    entry
   });
 }

@@ -3,20 +3,18 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useGuardian } from "@/components/GuardianProvider";
-import { BackLink } from "@/components/ui";
+import { BackLink, Spinner } from "@/components/ui";
 import { toast } from "@/components/primitives";
-import type { AutonomyLevel } from "@/lib/types";
+import { useBankLink } from "@/components/useBankLink";
+import { AUTO_CAP_MAX, AUTO_CAP_MIN, AUTONOMY_LEVELS, AUTONOMY_NAME, UTIL_GUARD_DESC } from "@/lib/autonomy";
 
-const LEVELS: { value: AutonomyLevel; name: string }[] = [
-  { value: "off", name: "Warn only" },
-  { value: "ask", name: "Ask first" },
-  { value: "auto", name: "Act for me" },
-];
+const LEVELS = AUTONOMY_LEVELS.map((value) => ({ value, name: AUTONOMY_NAME[value] }));
 
 export default function SettingsPage() {
   const { state, facts, loading, updateSettings } = useGuardian();
   const [cap, setCap] = useState<number | null>(null);
   const [cushion, setCushion] = useState<number | null>(null);
+  const bankLink = useBankLink("/settings");
 
   if (loading || !state || !facts) return null;
 
@@ -38,7 +36,7 @@ export default function SettingsPage() {
       {/* utilisation guard autonomy */}
       <section className="rise card px-5 py-4" style={{ "--d": "0.1s" } as React.CSSProperties}>
         <p className="text-[13.5px] text-cream">Utilisation guard</p>
-        <p className="mt-0.5 text-[12px] text-faint">pre-statement paydowns</p>
+        <p className="mt-0.5 text-[12px] text-faint">pre-statement paydowns · {UTIL_GUARD_DESC[level]}</p>
         <div className="mt-3 flex rounded-xl border border-(--hairline) p-0.5" role="radiogroup" aria-label="Utilisation guard autonomy">
           {LEVELS.map((l) => {
             const active = level === l.value;
@@ -50,7 +48,7 @@ export default function SettingsPage() {
                 onClick={async () => {
                   if (active) return;
                   await updateSettings({ utilGuard: l.value });
-                  toast(`Utilisation guard: ${l.name.toLowerCase()}`);
+                  toast(`Utilisation guard: ${l.name}`);
                 }}
                 className={`flex-1 rounded-[10px] px-2 py-2 text-[12.5px] transition-colors ${active ? "bg-ink-4 text-gold" : "text-faint hover:text-cream-2"}`}
               >
@@ -68,8 +66,8 @@ export default function SettingsPage() {
             </div>
             <input
               type="range"
-              min={5000}
-              max={30000}
+              min={AUTO_CAP_MIN}
+              max={AUTO_CAP_MAX}
               step={1000}
               value={capValue}
               onChange={(e) => setCap(Number(e.target.value))}
@@ -95,13 +93,39 @@ export default function SettingsPage() {
         <div>
           <p className="text-[13.5px] text-cream">Autopay guard</p>
           <p className="mt-0.5 text-[12px] text-faint">
-            {state.autopay.armed ? "armed" : state.settings.autopayGuard === "off" ? "off" : "ask first"} · manage
+            {AUTONOMY_NAME[state.settings.autopayGuard]}
+            {state.autopay.armed ? " · armed" : ""} · manage
           </p>
         </div>
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="var(--color-faint)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
           <path d="m5.5 3 4 4-4 4" />
         </svg>
       </Link>
+
+      {/* bank connection — declining at onboarding is never a dead end */}
+      <section className="rise card px-5 py-4" style={{ "--d": "0.16s" } as React.CSSProperties}>
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <p className="text-[13.5px] text-cream">Bank connection</p>
+            <p className="mt-0.5 text-[12px] text-faint">
+              {state.bank.balance === null
+                ? "not linked — I can warn and propose, but never move money"
+                : state.bankLink === "aa"
+                  ? "HDFC savings ··4821 · via Account Aggregator (simulator) · read-only"
+                  : "HDFC savings ··4821 · read-only"}
+            </p>
+          </div>
+          {state.bank.balance === null && (
+            <button
+              onClick={bankLink.link}
+              disabled={bankLink.connecting}
+              className={`btn-gold flex shrink-0 items-center gap-2 px-3.5 py-2 text-[13px] ${bankLink.connecting ? "pending" : ""}`}
+            >
+              {bankLink.connecting ? <><Spinner /> Linking…</> : "Link"}
+            </button>
+          )}
+        </div>
+      </section>
 
       {/* the cushion — a product input, not a demo knob */}
       <section className="rise card px-5 py-4" style={{ "--d": "0.18s" } as React.CSSProperties}>

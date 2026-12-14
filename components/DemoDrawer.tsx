@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useGuardian } from "./GuardianProvider";
 import { toast } from "./primitives";
-import { Spinner } from "./ui";
+import { prettyModel, Spinner } from "./ui";
 
 /**
  * Every demo-only control lives here, deliberately OUTSIDE the product
@@ -24,13 +24,17 @@ export function DemoDrawer({
     provider: string | null;
     model: string | null;
     connectors?: { bank: string; payment: string };
+    chain?: { provider: string; model: string }[];
+    probe?: { ok: boolean; detail: string };
   } | null>(null);
   const [bankDraft, setBankDraft] = useState<number | null>(null);
   const [bufferDraft, setBufferDraft] = useState<number | null>(null);
 
   useEffect(() => {
     if (!open || llm) return;
-    fetch("/api/llm-status")
+    // ?probe=1 makes one real call, so "Words" reports what actually works,
+    // not just what's configured.
+    fetch("/api/llm-status?probe=1")
       .then((r) => r.json())
       .then(setLlm)
       .catch(() => setLlm({ provider: null, model: null }));
@@ -56,7 +60,7 @@ export function DemoDrawer({
       <button
         onClick={() => setOpen(!open)}
         aria-expanded={open}
-        className="fixed bottom-4 right-4 z-50 flex items-center gap-1.5 rounded-full border border-(--hairline-strong) px-3 py-1.5 text-[11.5px] text-faint transition-colors hover:text-cream-2"
+        className="fixed left-1/2 top-1 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-(--hairline-strong) px-2.5 py-0.5 text-[10.5px] text-faint transition-colors hover:text-cream-2 sm:bottom-4 sm:left-auto sm:right-4 sm:top-auto sm:translate-x-0 sm:px-3 sm:py-1.5 sm:text-[11.5px]"
         style={{ background: "rgba(13,15,21,0.92)", backdropFilter: "blur(8px)" }}
       >
         <span aria-hidden className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: open ? "var(--color-gold)" : "var(--color-faint)" }} />
@@ -65,7 +69,7 @@ export function DemoDrawer({
 
       {open && (
         <aside
-          className="fade-in fixed bottom-14 right-4 z-50 flex w-[300px] flex-col gap-4 rounded-2xl border border-(--hairline-strong) p-4"
+          className="fade-in fixed inset-x-3 top-8 z-50 flex max-h-[calc(100dvh-3rem)] flex-col gap-4 overflow-y-auto rounded-2xl border border-(--hairline-strong) p-4 sm:inset-x-auto sm:bottom-14 sm:right-4 sm:top-auto sm:w-[300px]"
           style={{ background: "rgba(13,15,21,0.97)", backdropFilter: "blur(12px)", boxShadow: "0 20px 60px rgba(0,0,0,0.55)" }}
           aria-label="Demo controls"
         >
@@ -144,7 +148,17 @@ export function DemoDrawer({
 
           {/* connector + LLM status */}
           <p className="border-t border-(--hairline) pt-2.5 text-[11px] leading-relaxed text-faint">
-            Words: {llm ? (llm.provider ? `${llm.provider} · ${llm.model}` : "templated (no provider configured)") : "checking…"}
+            Words:{" "}
+            {llm
+              ? llm.provider
+                ? `${prettyModel(llm.model ?? "")} via ${llm.provider}${llm.chain && llm.chain.length > 1 ? ` (fallback: ${llm.chain.slice(1).map((c) => c.provider).join(", ")})` : ""}`
+                : "templated (no provider configured)"
+              : "checking…"}
+            {llm?.probe && (
+              <span style={{ color: llm.probe.ok ? "var(--color-sage)" : "var(--color-alert-red)" }}>
+                {llm.probe.ok ? " · live ✓" : ` · failing: ${llm.probe.detail}`}
+              </span>
+            )}
             {llm?.connectors && (
               <>
                 <br />

@@ -1,6 +1,8 @@
 "use client";
 
+import { useState } from "react";
 import { useGuardian } from "./GuardianProvider";
+import { provenanceLabel } from "./ui";
 
 /**
  * Desktop-only side rail: the demo narrating its own architecture, live.
@@ -8,16 +10,16 @@ import { useGuardian } from "./GuardianProvider";
  * the words came from; layer 3 shows the checks the last action ran through.
  */
 export function CaseStudyRail() {
-  const { state, facts, lastVerdict, lastSource, lastChatTrace } = useGuardian();
+  const { state, facts, lastVerdict, lastSource, lastModel, lastFallback, lastChatTrace, updateSettings } =
+    useGuardian();
+  const [switching, setSwitching] = useState(false);
 
   if (!facts || !state) return null;
 
   const sourceLabel =
     lastSource === null
-      ? "waiting for the first explanation"
-      : lastSource === "template"
-        ? "deterministic template (no key configured)"
-        : `live model via ${lastSource}`;
+      ? "waiting for the first answer — ask something in the Ask tab"
+      : provenanceLabel(lastSource, lastModel ?? undefined, lastFallback ?? undefined);
 
   return (
     <aside className="sticky top-0 hidden max-h-dvh w-[320px] shrink-0 flex-col justify-center gap-5 py-10 xl:flex">
@@ -25,6 +27,37 @@ export function CaseStudyRail() {
       <h2 className="serif text-[22px] leading-snug text-cream">
         Three layers, one boundary: the model explains, the rules decide.
       </h2>
+
+      {/* scenario switch — the multi-obligation planning lives in Real life */}
+      <div className="flex items-center justify-between gap-3 rounded-2xl border border-(--hairline) px-4 py-2.5">
+        <p className="text-[12px] leading-snug text-mute">
+          {state.scenario === "simple"
+            ? "One card. Try Real life for two cards + an EMI competing for the same cash."
+            : "Real life: two cards and an EMI compete for the same cash."}
+        </p>
+        <div className="flex shrink-0 rounded-lg border border-(--hairline) p-0.5" role="radiogroup" aria-label="Demo scenario">
+          {(["simple", "messy"] as const).map((sc) => (
+            <button
+              key={sc}
+              role="radio"
+              aria-checked={state.scenario === sc}
+              disabled={switching}
+              onClick={async () => {
+                if (state.scenario === sc) return;
+                setSwitching(true);
+                try {
+                  await updateSettings({ scenario: sc });
+                } finally {
+                  setSwitching(false);
+                }
+              }}
+              className={`rounded-md px-2 py-1 text-[11px] transition-colors ${state.scenario === sc ? "bg-ink-4 text-gold" : "text-faint hover:text-cream-2"}`}
+            >
+              {sc === "simple" ? "One card" : "Real life"}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="flex flex-col gap-3">
         <section className="card p-4">

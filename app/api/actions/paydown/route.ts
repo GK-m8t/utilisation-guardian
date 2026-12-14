@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
+import { respond, withState } from "@/lib/respond";
 import { checkPolicy } from "@/lib/policy";
 import { evaluate } from "@/lib/rulesEngine";
 import { appendLog, getState, primaryCard } from "@/lib/store";
@@ -15,7 +16,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * gate first — there is no code path that moves money without a verdict.
  */
 export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({}));
+  return withState(req, (body) => handle(body));
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function handle(body: Record<string, any>) {
   const amount = Number(body?.amount);
   const consent = body?.consent === true;
   const initiator = body?.initiator === "agent" ? "agent" : "user";
@@ -31,7 +36,7 @@ export async function POST(req: NextRequest) {
       amount: Number.isFinite(amount) ? amount : undefined,
       note: `Blocked a ${Number.isFinite(amount) ? inr(amount) : ""} paydown — ${verdict.reason}`,
     });
-    return NextResponse.json({ ok: false, verdict }, { status: 403 });
+    return respond({ ok: false, verdict }, { status: 403 });
   }
 
   const factsBefore = evaluate(state);
@@ -72,11 +77,9 @@ export async function POST(req: NextRequest) {
     note: `Moved ${inr(amount)} from ${card.issuer} savings to your card to protect your score before the ${factsBefore.statementDate} statement. Utilisation ${pct(before)} → ${pct(after)}.${remaining > 0 ? ` Scheduled ${inr(remaining)} for ${dueDate}.` : ""}${initiator === "agent" ? " (Autonomous, within your cap.)" : ""}`,
   });
 
-  return NextResponse.json({
+  return respond({
     ok: true,
     verdict,
-    entry,
-    state,
-    facts: evaluate(state),
+    entry
   });
 }

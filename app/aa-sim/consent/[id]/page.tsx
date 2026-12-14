@@ -9,8 +9,18 @@ import { useRouter } from "next/navigation";
  * hosted consent page is its own branded screen. Mirrors the real consent
  * anatomy: who is asking, for what data, for which period, how often.
  */
-export default function AaConsentPage({ params }: { params: Promise<{ id: string }> }) {
+const RETURN_PATHS = ["/onboarding", "/settings"];
+
+export default function AaConsentPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ return?: string }>;
+}) {
   const { id } = use(params);
+  const { return: ret } = use(searchParams);
+  const back = ret && RETURN_PATHS.includes(ret) ? ret : "/onboarding";
   const router = useRouter();
 
   return (
@@ -59,14 +69,14 @@ export default function AaConsentPage({ params }: { params: Promise<{ id: string
 
         <div className="mt-auto flex flex-col gap-2 pb-2">
           <button
-            onClick={() => router.push(`/onboarding?aa=granted&session=${id}`)}
+            onClick={() => router.push(`${back}?aa=granted&session=${id}`)}
             className="w-full rounded-xl py-3 text-[14px] font-semibold"
             style={{ background: "#2f6fb4", color: "#eef5fc" }}
           >
             Approve — share once
           </button>
           <button
-            onClick={() => router.push("/onboarding?aa=denied")}
+            onClick={() => router.push(`${back}?aa=denied`)}
             className="w-full rounded-xl py-2.5 text-[13px]"
             style={{ border: "1px solid rgba(147,197,253,0.25)", color: "#9db4cd" }}
           >

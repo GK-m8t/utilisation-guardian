@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { explain } from "@/lib/llm";
 import { evaluate } from "@/lib/rulesEngine";
 import { getState } from "@/lib/store";
+import { withState } from "@/lib/respond";
 import type { ExplainKind } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -15,9 +16,9 @@ const KINDS: ExplainKind[] = ["alert", "recommendation", "action-summary", "out-
  * provider is configured, so this always answers.
  */
 export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({}));
-  const kind: ExplainKind = KINDS.includes(body?.kind) ? body.kind : "recommendation";
-  const facts = evaluate(getState());
-  const explanation = await explain(facts, kind);
-  return NextResponse.json(explanation);
+  return withState(req, async (body) => {
+    const kind: ExplainKind = KINDS.includes(body.kind) ? body.kind : "recommendation";
+    const explanation = await explain(evaluate(getState()), kind);
+    return NextResponse.json(explanation); // read-only: no state echo
+  });
 }

@@ -1,6 +1,7 @@
 import { dayLabel, inr, nextMonthLabel, pct } from "./format";
 import { severityFor } from "./rulesEngine";
 import { getCard } from "./store";
+import { reserveTotal, type Constraints } from "./constraints";
 import type { ActionProposal, AppState, Card } from "./types";
 
 /**
@@ -16,12 +17,25 @@ export interface ToolResult {
   [key: string]: unknown;
 }
 
+// Tool results are dynamic JSON; summaries read them loosely.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = Record<string, any>;
+
 export interface ToolDef {
   name: string;
+  /** plain-English step name for the product UI ("Checked your card usage") */
+  label: string;
   description: string;
   /** JSON-schema-lite, shown to the model in the system prompt */
   params: Record<string, string>;
-  run: (state: AppState, args: Record<string, unknown>) => ToolResult;
+  /**
+   * `session` carries constraints the user stated earlier in the chat
+   * (money held back, new bills). The tools apply them deterministically,
+   * so a plan honours them even if the model forgets to pass them.
+   */
+  run: (state: AppState, args: Record<string, unknown>, session: Constraints) => ToolResult;
+  /** one human line describing the result, for "How I worked this out" */
+  summarize: (result: Json) => string;
 }
 
 // ---- date helpers on the frozen demo clock ----
@@ -67,6 +81,8 @@ function impactBandFor(utilisationPct: number): string {
 export const TOOLS: ToolDef[] = [
   {
     name: "getUtilisation",
+    label: "Checked your card usage",
+    summarize: (r) => `${r.issuer} at ${r.utilisation} · ${r.balance} of ${r.limit}`,
     description: "Current balance, limit and utilisation of one card.",
     params: { cardId: "string — 'hdfc' or 'icici' (omit for the primary card)" },
     run(state, args) {
@@ -84,6 +100,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "getStatementTiming",
+    label: "Checked your statement dates",
+    summarize: (r) => `${r.issuer} statement ${r.statementDate} (in ${r.daysUntilStatement} days) · due ${r.dueDate}`,
     description:
       "Statement-cut and due dates for one card, plus why the statement date matters (the bureau snapshot).",
     params: { cardId: "string (omit for the primary card)" },
@@ -104,16 +122,19 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "simulatePaydown",
+    label: "Tried out a payment",
+    summarize: (r) =>
+      `${r.amount} takes it from ${r.utilisationBefore} to ${r.utilisationAfter} · ${r.affordableWithoutBreachingCushion ? "affordable" : `over the safe ${r.maxSafeToday}`}`,
     description:
       "What paying an amount onto a card does: resulting utilisation, and whether it's affordable without breaching the safety cushion.",
     params: { cardId: "string", amount: "number — rupees to pay" },
-    run(state, args) {
+    run(state, args, session) {
       const card = requireCard(state, args);
       const amount = Math.round(Number(args.amount));
       if (!Number.isFinite(amount) || amount <= 0) throw new Error("amount must be a positive number");
       const capped = Math.min(amount, card.balance);
       const after = (card.balance - capped) / card.limit;
-      const maxSafe = deployable(state);
+      const maxSafe = deployable(state, reserveTotal(session));
       return {
         cardId: card.id,
         amount: inr(capped),
@@ -127,6 +148,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "projectScoreImpact",
+    label: "Estimated the score impact",
+    summarize: (r) => `${r.utilisation}: ${String(r.impactBand).replace(/ \(estimate, not a promise\)/, "")} (estimate)`,
     description:
       "Directional score-impact band for a utilisation level. ALWAYS an estimate, never a promise.",
     params: { utilisationPct: "number — e.g. 82" },
@@ -142,10 +165,13 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "getObligations",
+    label: "Listed everything you owe",
+    summarize: (r) =>
+      `${(r.obligations as Json[]).length} item${(r.obligations as Json[]).length === 1 ? "" : "s"} due · ${r.deployableToday} safe to move${(r.reservesHeld as Json[]).length ? " after what you’re holding back" : ""}`,
     description:
-      "Everything owed this cycle — every card (balance, utilisation, statement/due dates, minimum due) and every EMI — sorted by urgency.",
+      "Everything owed this cycle — every card (balance, utilisation, statement/due dates, minimum due), every EMI, and bills the user mentioned in chat — sorted by urgency. deployableToday already subtracts money the user asked to hold back.",
     params: {},
-    run(state) {
+    run(state, _args, session) {
       const cards = state.cards.map((card) => {
         const stmt = statementDateOf(state, card);
         return {
@@ -171,11 +197,21 @@ export const TOOLS: ToolDef[] = [
         mustPay: true,
         ifMissed: e.consequence,
       }));
+      const declared = session.obligations.map((o) => ({
+        kind: "emi" as const,
+        name: o.name,
+        amount: inr(o.amount),
+        dueDate: "this cycle (you mentioned it)",
+        daysUntilDue: 0,
+        mustPay: true,
+        ifMissed: "a missed EMI is reported as a default — a far bigger hit than high utilisation",
+      }));
       return {
         bankBalance: state.bank.balance !== null ? inr(state.bank.balance) : "unavailable",
         safetyCushion: inr(state.bank.safetyBuffer),
-        deployableToday: inr(deployable(state)),
-        obligations: [...emis, ...cards].sort(
+        reservesHeld: session.reserves.map((r) => ({ amount: inr(r.amount), reason: r.reason })),
+        deployableToday: inr(deployable(state, reserveTotal(session))),
+        obligations: [...declared, ...emis, ...cards].sort(
           (a, b) =>
             ("daysUntilDue" in a ? a.daysUntilDue : a.daysUntilStatement) -
             ("daysUntilDue" in b ? b.daysUntilDue : b.daysUntilStatement)
@@ -185,6 +221,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "loanEligibilitySignal",
+    label: "Read your loan-eligibility signal",
+    summarize: (r) => `“${r.signalNow}” today · “${r.ifReportedUnder30.signal}” if reported under 30%`,
     description:
       "Directional read on loan eligibility from utilisation, score band and recent enquiries. Hedged — likely / uncertain / unlikely, never a promise.",
     params: {},
@@ -214,30 +252,46 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "buildPlan",
+    label: "Built your payment plan",
+    summarize: (r) =>
+      `${(r.steps as Json[]).map((st) => `${st.amount} → ${String(st.pay).replace(/ \(.*\)$/, "")}`).join(", ") || "nothing to move"}${(r.reservesHeld as Json[]).length ? ` · holding back ${(r.reservesHeld as Json[]).map((x) => x.amount).join(" + ")}` : ""}`,
     description:
-      "The prioritised payment plan for the money that can be moved safely today. Optional reserves let the user hold money back (e.g. rent). Hard obligations (EMIs) come first, then the riskiest statement.",
+      "The prioritised payment plan for the money that can be moved safely today. Reserves hold money back (e.g. rent); obligations add bills the user mentioned (e.g. a phone EMI). Constraints the user stated earlier in the chat are applied automatically. Hard obligations (EMIs) come first, then the riskiest statement.",
     params: {
       reserves:
         "optional array of {amount: number, reason: string} — cash the user needs to keep aside",
+      obligations:
+        "optional array of {name: string, amount: number} — extra must-pay bills the user mentioned",
     },
-    run(state, args) {
-      const reserves = Array.isArray(args.reserves)
-        ? (args.reserves as { amount: number; reason?: string }[])
-            .map((r) => ({ amount: Math.round(Number(r.amount)) || 0, reason: String(r.reason ?? "set aside") }))
-            .filter((r) => r.amount > 0)
-        : [];
-      const reserveTotal = reserves.reduce((s, r) => s + r.amount, 0);
-      let cash = deployable(state, reserveTotal);
+    run(state, args, session) {
+      const parse = <T extends { amount: number }>(v: unknown, map: (r: Json) => T): T[] =>
+        Array.isArray(v) ? (v as Json[]).map(map).filter((r) => r.amount > 0) : [];
+      const reserves = [...session.reserves];
+      for (const r of parse(args.reserves, (r) => ({ amount: Math.round(Number(r.amount)) || 0, reason: String(r.reason ?? "set aside") }))) {
+        if (!reserves.some((x) => x.amount === r.amount)) reserves.push(r);
+      }
+      const extra = [...session.obligations];
+      for (const o of parse(args.obligations, (o) => ({ amount: Math.round(Number(o.amount)) || 0, name: String(o.name ?? "Bill") }))) {
+        if (!extra.some((x) => x.amount === o.amount)) extra.push(o);
+      }
+      const heldBack = reserves.reduce((s, r) => s + r.amount, 0);
+      let cash = deployable(state, heldBack);
       const steps: { order: number; pay: string; amount: string; why: string }[] = [];
       let order = 1;
 
       // 1. Hard obligations first — an EMI default outweighs any utilisation hit.
-      for (const emi of [...state.emis].sort((a, b) => a.dueDay - b.dueDay)) {
+      const hard = [
+        ...extra.map((o) => ({ name: o.name, amount: o.amount, due: "", consequence: "a missed EMI is reported as a default — a far bigger hit than high utilisation" })),
+        ...[...state.emis]
+          .sort((a, b) => a.dueDay - b.dueDay)
+          .map((e) => ({ name: e.name, amount: e.amount, due: dayLabel(e.monthLabel, e.dueDay), consequence: e.consequence })),
+      ];
+      for (const emi of hard) {
         if (cash >= emi.amount) {
           cash -= emi.amount;
           steps.push({
             order: order++,
-            pay: `${emi.name} (due ${dayLabel(emi.monthLabel, emi.dueDay)})`,
+            pay: emi.due ? `${emi.name} (due ${emi.due})` : emi.name,
             amount: inr(emi.amount),
             why: `non-negotiable — ${emi.consequence}`,
           });
@@ -284,7 +338,7 @@ export const TOOLS: ToolDef[] = [
         }));
 
       return {
-        deployableToday: inr(deployable(state, reserveTotal)),
+        deployableToday: inr(deployable(state, heldBack)),
         reservesHeld: reserves.map((r) => ({ amount: inr(r.amount), reason: r.reason })),
         cushionUntouched: inr(state.bank.safetyBuffer),
         steps,
@@ -296,6 +350,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "proposeAction",
+    label: "Prepared a payment for your approval",
+    summarize: (r) => `${r.proposal?.label ?? "proposal"} — nothing moves without your yes`,
     description:
       "Propose a consent-gated action (paydown or limit-increase). NEVER executes — it hands the user a button that routes through the consent screen and the policy gate.",
     params: {

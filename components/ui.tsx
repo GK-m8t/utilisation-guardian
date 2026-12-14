@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import type { ActionLogEntry, LlmSource, Severity } from "@/lib/types";
+import type { ActionLogEntry, LlmFallback, LlmSource, Severity } from "@/lib/types";
 
 export function BackLink({ href, label }: { href: string; label: string }) {
   return (
@@ -45,21 +45,62 @@ export function SeverityChip({ severity, pct }: { severity: Severity; pct: numbe
   );
 }
 
-const SOURCE_LABEL: Record<LlmSource, string> = {
-  template: "templated copy — no model configured",
-  ollama: "local open model",
-  hf: "open model, Hugging Face",
-  frontier: "frontier model",
+const PROVIDER_NAME: Record<Exclude<LlmSource, "template">, string> = {
+  groq: "Groq",
+  gemini: "Gemini",
+  ollama: "local Ollama",
+  frontier: "frontier API",
 };
 
+/** "llama-3.3-70b-versatile" → "Llama 3.3 70B"; "gemini-2.5-flash" → "Gemini 2.5 Flash". */
+export function prettyModel(model: string): string {
+  const m = model.split("/").pop() ?? model;
+  const llama = m.match(/llama-?(\d+(?:\.\d+)?)-(\d+)b/i);
+  if (llama) return `Llama ${llama[1]} ${llama[2]}B`;
+  return m
+    .replace(/-(versatile|instruct|latest|preview)$/i, "")
+    .split("-")
+    .map((w) => (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+const FALLBACK_NOTE: Record<LlmFallback, string> = {
+  "no-provider": "no model configured",
+  "provider-error": "model unavailable, fell back",
+  guard: "model answer failed the number check",
+  timeout: "model too slow, fell back",
+};
+
+/** One provenance line for any words on screen: live model, or which template and why. */
+export function provenanceLabel(
+  source: LlmSource | "canned",
+  model?: string,
+  fallback?: LlmFallback
+): string {
+  if (source === "template" || source === "canned") {
+    const kind = source === "canned" ? "grounded template" : "templated copy";
+    return fallback ? `${kind} · ${FALLBACK_NOTE[fallback]}` : kind;
+  }
+  const name = model ? prettyModel(model) : "open model";
+  return `${name} via ${PROVIDER_NAME[source] ?? source}`;
+}
+
 /** Small provenance chip: where did these words come from? */
-export function WordsBadge({ source }: { source: LlmSource }) {
+export function WordsBadge({
+  source,
+  model,
+  fallback,
+}: {
+  source: LlmSource;
+  model?: string;
+  fallback?: LlmFallback;
+}) {
   return (
     <span className="inline-flex items-center gap-1.5 text-[11.5px] italic text-faint">
       <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" aria-hidden>
         <path d="M2 9.5c1.8-.4 2.4-1.6 2.6-2.8A2.6 2.6 0 1 1 7 9c-1 .9-2.8 1-5 .5Z" />
       </svg>
-      words from {SOURCE_LABEL[source]}
+      words from {provenanceLabel(source, model, fallback)}
     </span>
   );
 }
@@ -73,6 +114,8 @@ const LOG_DOT: Record<ActionLogEntry["type"], string> = {
   "autopay-payment": "var(--color-gold)",
   "policy-deny": "var(--color-alert-red)",
   "settings-change": "var(--color-faint)",
+  consent: "var(--color-sage)",
+  setup: "var(--color-gold)",
 };
 
 const LOG_TITLE: Record<ActionLogEntry["type"], string> = {
@@ -83,7 +126,9 @@ const LOG_TITLE: Record<ActionLogEntry["type"], string> = {
   "autopay-arm": "Autopay armed",
   "autopay-payment": "Autopay paid your bill",
   "policy-deny": "Guardrail blocked an action",
-  "settings-change": "Autonomy updated",
+  "settings-change": "Settings updated",
+  consent: "Bank consent",
+  setup: "Guardian set up",
 };
 
 export function ActionLog({ entries }: { entries: ActionLogEntry[] }) {

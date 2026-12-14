@@ -13,7 +13,9 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. **No API key, no database, no configuration required** — the LLM layer degrades to a deterministic templated explanation, chat degrades to grounded canned answers, and state lives in memory (there's a "Reset the demo scenario" button under Activity).
+Open http://localhost:3000. **No API key, no database, no configuration required** — the LLM layer degrades to a deterministic templated explanation, chat degrades to grounded canned answers, and state is held in the browser (there's a "Reset the demo" button in the demo drawer).
+
+For live model words, add one key to `.env.local`: `GROQ_API_KEY` (Llama 3.3 70B on Groq) or `GEMINI_API_KEY`.
 
 Two seeded scenarios (switch in Settings):
 - **One card** — George, 24, Bengaluru. HDFC card, ₹60,000 limit, ₹49,200 balance (**82% utilisation**), statement on the 30th, today is the 20th. Bank ₹38,000, of which ₹15,000 is essentials until salary. Score 761.
@@ -64,12 +66,15 @@ Set `LLM_PROVIDER` in `.env.local` (see `.env.example`):
 
 | Provider | Setup | Notes |
 |---|---|---|
-| *(unset)* | none | Deterministic templated explanation. The app never blocks on a model. |
-| `ollama` | [Install Ollama](https://ollama.com), `ollama pull llama3.2` | **Recommended default.** Local open model: keyless, offline, free. |
-| `hf` | `HF_API_TOKEN` | Hugging Face Inference API (default `meta-llama/Llama-3.3-70B-Instruct`). The easy way to get a live open model on a Vercel deploy. |
+| *(unset, no keys)* | none | Deterministic templated explanation. The app never blocks on a model. |
+| `groq` | `GROQ_API_KEY` | **Recommended for deploys.** Open model (default `llama-3.3-70b-versatile`) on Groq: fast, free tier. Auto-detected when the key is set. |
+| `gemini` | `GEMINI_API_KEY` | Google Gemini via its OpenAI-compatible endpoint (default `gemini-2.5-flash`, override with `GEMINI_MODEL`). |
+| `ollama` | [Install Ollama](https://ollama.com), `ollama pull llama3.2` | Local open model: keyless, offline, free. |
 | `frontier` | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | Frontier API, for comparison. |
 
-All providers sit behind one interface (`explain(facts, kind)`) — swapping is one env var. Any failure or timeout silently falls back to the template. The UI shows a small provenance badge ("words from…") so you can see which source produced the copy.
+`LLM_PROVIDER` is optional: with it unset the app uses Groq if `GROQ_API_KEY` is present, else Gemini. With both keys set, the second is an automatic fallback when the first errors or rate-limits. All providers sit behind one interface — any failure or timeout falls back to the grounded template, and the UI says **why** ("words from Llama 3.3 70B via Groq", or "grounded template · model unavailable"). `GET /api/llm-status?probe=1` makes one live call so misconfiguration shows up as a real error.
+
+Free-tier note: a chat turn makes several model calls (tool chaining), so rapid-fire questions can hit Groq's per-minute token cap. Those turns fall back to the grounded template and are labelled as such; setting a Gemini key as well gives you a fallback.
 
 **Why open-model-first for production:** this workload is high-volume, short-form, vernacular explanation — exactly what a small self-hosted open model does well. At scale, per-call frontier pricing dominates unit economics; and the payloads contain financial PII, where RBI data-localisation expectations make keeping inference in-country and in-house the safer default. A frontier API remains a fallback for rare hard cases only.
 
@@ -87,7 +92,7 @@ On wide screens, a side rail narrates the architecture live: the numbers the rul
 
 ## API surface
 
-- `GET /api/state` — full snapshot (`POST` resets the demo)
+- `GET /api/state` — a fresh seed snapshot (`POST { state }` resets the demo). Every route below takes the client snapshot as `state` in its JSON body; mutating routes return the updated `state` + `facts`
 - `POST /api/guardian/evaluate` — rules engine: detection, amounts, severity, impact band
 - `POST /api/guardian/explain` — LLM layer (`{ kind: "alert" | "recommendation" | "action-summary" | "out-of-scope" }`)
 - `POST /api/chat` — grounded chat: `{ messages }` → answer + tool trace + optional consent-gated action proposal
@@ -108,7 +113,9 @@ Phase-2 integrations live behind `lib/connectors/`, each with the same contract 
 
 ## Deploying
 
-Standard Next.js — deploys to Vercel free tier as-is (`vercel` or import the repo). State is in-memory per serverless instance, which is fine for a demo; the reset button reseeds after cold starts. Optionally set `LLM_PROVIDER=hf` + `HF_API_TOKEN` (or `frontier` + a key) in the project's environment variables for live explanations.
+Standard Next.js — deploys to Vercel free tier as-is (`vercel` or import the repo). Set `GROQ_API_KEY` and/or `GEMINI_API_KEY` in the project's environment variables for live words.
+
+**State is client-carried.** Serverless instances share no memory, so the browser holds the demo snapshot (localStorage) and sends it with every API call; each route runs inside a request scope (`runWithState()` in `lib/store.ts`, AsyncLocalStorage) and returns the updated snapshot. Every visitor gets their own demo, and progress survives cold starts and instance hops. The policy gate still runs server-side on every action, and consent is per request, never read from the snapshot.
 
 ## Success metrics (for the case study)
 

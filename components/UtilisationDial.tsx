@@ -46,11 +46,17 @@ function useSweep(to: number, from: number, duration = 1100) {
   const raf = useRef(0);
   useEffect(() => {
     if (reduced) return;
-    const t0 = performance.now();
+    // Start the clock on the first frame's own timestamp. A rAF timestamp can
+    // be EARLIER than performance.now() taken here (it's the frame start), and
+    // a negative progress fed into the cubic ease overshoots wildly (-1720%).
+    let t0: number | null = null;
+    const lo = Math.min(from, to);
+    const hi = Math.max(from, to);
     const tick = (t: number) => {
-      const p = Math.min(1, (t - t0) / duration);
+      if (t0 === null) t0 = t;
+      const p = Math.min(1, Math.max(0, (t - t0) / duration));
       const eased = 1 - Math.pow(1 - p, 3);
-      setV(from + (to - from) * eased);
+      setV(Math.min(hi, Math.max(lo, from + (to - from) * eased)));
       if (p < 1) raf.current = requestAnimationFrame(tick);
     };
     raf.current = requestAnimationFrame(tick);

@@ -67,7 +67,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       <div className="relative mx-auto flex min-h-dvh max-w-[1180px] items-stretch justify-center gap-14 px-0 sm:px-6">
         {/* the phone */}
         <main className="relative flex h-dvh w-full max-w-[410px] flex-col overflow-hidden sm:my-6 sm:h-[calc(100dvh-3rem)] sm:rounded-[2rem] sm:border sm:border-(--hairline) sm:bg-ink-2/60 sm:shadow-[0_40px_120px_rgba(0,0,0,0.55)]">
-          <div className={`flex-1 overflow-y-auto px-5 pt-6 sm:px-6 sm:pt-7 ${isFlow ? "pb-8" : "pb-24"}`}>
+          <div className={`phone-scroll flex-1 overflow-y-auto px-5 pt-6 sm:px-6 sm:pt-7 ${isFlow ? "pb-8" : "pb-24"}`}>
             {children}
           </div>
 

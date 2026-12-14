@@ -9,6 +9,7 @@ export default function GuardianPage() {
 
   if (loading || !facts || !state) return null;
 
+  const noBank = !facts.bankDataAvailable;
   const nothingSafe = facts.affordableNow <= 0;
 
   return (
@@ -102,7 +103,17 @@ export default function GuardianPage() {
 
       {/* docked action */}
       <div className="mt-auto pb-2 pt-2">
-        {nothingSafe ? (
+        {noBank ? (
+          <div className="card px-4 py-3.5 text-center">
+            <p className="text-[13px] leading-relaxed text-mute">
+              I can’t see your bank, so I won’t guess with your money. Getting under
+              30% means paying {facts.display.paydownTo30} before {facts.statementDate}.
+            </p>
+            <Link href="/settings" className="btn-quiet mt-3 inline-flex w-full items-center justify-center px-4 py-2.5 text-[13.5px]">
+              Link your bank so I can work out a safe amount
+            </Link>
+          </div>
+        ) : nothingSafe ? (
           <div className="card px-4 py-3.5 text-center">
             <p className="text-[13px] text-mute">
               Everything in your bank is reserved for your{" "}

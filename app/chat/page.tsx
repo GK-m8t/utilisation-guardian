@@ -2,19 +2,22 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useGuardian } from "@/components/GuardianProvider";
-import { Spinner } from "@/components/ui";
-import type { ActionProposal, LlmSource, ToolTrace } from "@/lib/types";
+import { provenanceLabel, Spinner } from "@/components/ui";
+import type { ActionProposal, ChatReply, LlmFallback, LlmSource, ToolTrace } from "@/lib/types";
 
 interface Turn {
   role: "user" | "assistant";
   content: string;
   trace?: ToolTrace[];
   source?: LlmSource | "canned";
+  model?: string;
+  fallback?: LlmFallback;
   actionProposal?: ActionProposal;
 }
 
 const SUGGESTIONS_SIMPLE = [
   "I pay in full every month — why does this matter?",
+  "I need ₹10,000 for rent — re-plan?",
   "Will paying this down help me get a loan next month?",
   "Is it bad to just pay the minimum?",
 ];
@@ -24,14 +27,6 @@ const SUGGESTIONS_MESSY = [
   "Can I skip the card and just pay my EMI?",
   "I need ₹10,000 for rent — re-plan?",
 ];
-
-const SOURCE_NOTE: Record<string, string> = {
-  canned: "grounded template — no model configured",
-  ollama: "local open model",
-  hf: "open model, Hugging Face",
-  frontier: "frontier model",
-  template: "template",
-};
 
 function TraceLine({ trace }: { trace: ToolTrace[] }) {
   const [open, setOpen] = useState(false);
@@ -57,23 +52,20 @@ function TraceLine({ trace }: { trace: ToolTrace[] }) {
         >
           <path d="m3.5 2 3 3-3 3" />
         </svg>
-        How I worked this out — {trace.length} tool{trace.length > 1 ? "s" : ""}
+        How I worked this out — {trace.length} step{trace.length > 1 ? "s" : ""}
       </button>
       {open ? (
-        <ol className="mt-1.5 flex flex-col gap-1">
+        <ol className="mt-1.5 flex flex-col gap-1.5">
           {trace.map((t, i) => (
-            <li key={i} className="text-[11.5px] leading-relaxed text-faint">
-              <span className="text-gold">{t.tool}</span>
-              {Object.keys(t.args).length > 0 && (
-                <span className="text-mute">({JSON.stringify(t.args)})</span>
-              )}
-              <span className="block truncate opacity-70">→ {t.resultSummary}</span>
+            <li key={i} className="text-[11.5px] leading-relaxed text-faint" title={t.tool}>
+              <span className="text-cream-2">{i + 1}. {t.label ?? t.tool}</span>
+              <span className="block text-mute">{t.resultSummary}</span>
             </li>
           ))}
         </ol>
       ) : (
         <p className="mt-1 truncate text-[11px] text-faint opacity-80">
-          used: {trace.map((t) => t.tool).join(", ")}
+          {trace.map((t) => (t.label ?? t.tool).toLowerCase()).join(" · ")}
         </p>
       )}
     </div>
@@ -81,11 +73,12 @@ function TraceLine({ trace }: { trace: ToolTrace[] }) {
 }
 
 export default function ChatPage() {
-  const { state, loading, reportChatTrace, openSheet } = useGuardian();
+  const { state, loading, reportChat, openSheet, post } = useGuardian();
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const hydrated = useRef(false);
   const pendingPrefill = useRef<string | null>(null);
 
@@ -113,8 +106,18 @@ export default function ChatPage() {
     try {
       sessionStorage.setItem("guardian-chat", JSON.stringify(turns));
     } catch {}
-    endRef.current?.scrollIntoView({ block: "end" });
   }, [turns]);
+
+  // Keep the newest answer in view. Scroll the phone's scroll container to
+  // the very bottom: scrollIntoView on the last message would leave it
+  // underneath the sticky composer.
+  useEffect(() => {
+    let el: HTMLElement | null = rootRef.current?.parentElement ?? null;
+    while (el && !/(auto|scroll)/.test(getComputedStyle(el).overflowY)) el = el.parentElement;
+    if (!el) return;
+    const scroller = el;
+    requestAnimationFrame(() => scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }));
+  }, [turns.length, busy]);
 
   // fire the handoff question once state is ready
   useEffect(() => {
@@ -137,18 +140,13 @@ export default function ChatPage() {
     const history = [...turns, { role: "user" as const, content: q }];
     setTurns(history);
     try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: history.map((t) => ({
-            role: t.role,
-            content: t.content,
-            toolsUsed: t.trace?.map((tr) => tr.tool),
-          })),
-        }),
+      const reply = await post<Partial<ChatReply>>("/api/chat", {
+        messages: history.map((t) => ({
+          role: t.role,
+          content: t.content,
+          toolsUsed: t.trace?.map((tr) => tr.tool),
+        })),
       });
-      const reply = await res.json();
       setTurns((prev) => [
         ...prev,
         {
@@ -156,10 +154,12 @@ export default function ChatPage() {
           content: reply.text ?? "Something went sideways — try that again.",
           trace: reply.trace ?? [],
           source: reply.source,
+          model: reply.model,
+          fallback: reply.fallback,
           actionProposal: reply.actionProposal,
         },
       ]);
-      reportChatTrace(reply.trace ?? []);
+      reportChat({ trace: reply.trace ?? [], source: reply.source, model: reply.model, fallback: reply.fallback });
     } catch {
       setTurns((prev) => [
         ...prev,
@@ -171,7 +171,7 @@ export default function ChatPage() {
   }
 
   return (
-    <div className="flex min-h-full flex-col gap-5">
+    <div ref={rootRef} className="flex min-h-full flex-col gap-5">
       <header className="rise" style={{ "--d": "0s" } as React.CSSProperties}>
         <p className="lbl">Ask your Guardian</p>
         <h1 className="serif mt-1.5 text-[24px] leading-[1.15] text-cream">
@@ -222,7 +222,7 @@ export default function ChatPage() {
               {t.trace && <TraceLine trace={t.trace} />}
               {t.source && (
                 <p className="mt-1.5 text-[10.5px] italic text-faint opacity-80">
-                  words from {SOURCE_NOTE[t.source] ?? t.source}
+                  words from {provenanceLabel(t.source, t.model, t.fallback)}
                 </p>
               )}
             </div>

@@ -78,7 +78,7 @@ export default function HomePage() {
             The bureau will see {facts.display.utilisation} on {facts.statementDate}.
           </h2>
           <p className="mt-1 text-[13px] text-mute">
-            Even if you pay in full after. Roughly {facts.scoreImpactBand} at stake — an estimate.
+            Even if you pay in full after. {facts.scoreImpactBand} at stake — an estimate.
           </p>
           <Link href="/guardian" className="btn-gold mt-3 inline-flex w-full items-center justify-center px-4 py-2.5 text-[14px]">
             Fix it before {facts.statementDate}
@@ -94,7 +94,7 @@ export default function HomePage() {
             {state.emis.map((emi) => (
               <Link
                 key={emi.id}
-                href="/chat"
+                href={`/chat?q=${encodeURIComponent("Can I skip the card and just pay my EMI?")}`}
                 className="card flex items-center justify-between px-4 py-3 transition-opacity hover:opacity-90"
               >
                 <div>
@@ -126,7 +126,10 @@ export default function HomePage() {
                   </div>
                 );
               })}
-            <Link href="/chat" className="btn-quiet inline-flex w-full items-center justify-center px-4 py-2.5 text-[13px]">
+            <Link
+              href={`/chat?q=${encodeURIComponent("Which card should I pay first?")}`}
+              className="btn-quiet inline-flex w-full items-center justify-center px-4 py-2.5 text-[13px]"
+            >
               Plan across everything
             </Link>
           </div>
@@ -150,7 +153,7 @@ export default function HomePage() {
                   : { borderColor: "var(--hairline)", color: "var(--color-faint)" }
               }
             >
-              {state.autopay.armed ? "armed" : state.settings.autopayGuard === "off" ? "off" : "set up"}
+              {state.autopay.armed ? "armed" : state.settings.autopayGuard === "off" ? "warn only" : "set up"}
             </span>
           </Link>
           <div className="flex items-center justify-between rounded-2xl border border-(--hairline) px-4 py-3 opacity-55">

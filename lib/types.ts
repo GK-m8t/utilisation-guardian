@@ -64,7 +64,9 @@ export type ActionType =
   | "autopay-arm"
   | "autopay-payment"
   | "policy-deny"
-  | "settings-change";
+  | "settings-change"
+  | "consent"
+  | "setup";
 
 export interface ActionLogEntry {
   id: string;
@@ -93,8 +95,16 @@ export interface DemoClock {
   nudgedThisCycle: boolean;
 }
 
+/** How the bank signal got here: demo seed, AA consent, mock link, or declined. */
+export type BankLink = "seeded" | "aa" | "mock" | "declined";
+
 export interface AppState {
+  /** snapshot schema version — stale client snapshots are re-seeded */
+  version: number;
+  /** write counter: the client keeps the highest-rev snapshot it has seen */
+  rev: number;
   user: UserProfile;
+  bankLink: BankLink;
   /** first-run setup completed (bank linked, cushion set, autonomy chosen) */
   onboarded: boolean;
   scenario: Scenario;
@@ -186,7 +196,10 @@ export interface PolicyVerdict {
   checks: { name: string; pass: boolean; detail: string }[];
 }
 
-export type LlmSource = "ollama" | "hf" | "frontier" | "template";
+export type LlmSource = "ollama" | "groq" | "gemini" | "frontier" | "template";
+
+/** Why a grounded template was served instead of live model words. */
+export type LlmFallback = "no-provider" | "provider-error" | "guard" | "timeout";
 
 export type ExplainKind =
   | "alert"
@@ -197,6 +210,8 @@ export type ExplainKind =
 export interface Explanation {
   text: string;
   source: LlmSource;
+  model?: string;
+  fallback?: LlmFallback;
 }
 
 // ---- Grounded chat (the addendum's conversational layer) ----
@@ -211,6 +226,8 @@ export interface ChatMessage {
 /** One deterministic tool invocation the model made while answering. */
 export interface ToolTrace {
   tool: string;
+  /** plain-English name of the step, for the product UI */
+  label: string;
   args: Record<string, unknown>;
   resultSummary: string;
 }
@@ -226,6 +243,8 @@ export interface ActionProposal {
 export interface ChatReply {
   text: string;
   source: LlmSource | "canned";
+  model?: string;
+  fallback?: LlmFallback;
   trace: ToolTrace[];
   actionProposal?: ActionProposal;
 }

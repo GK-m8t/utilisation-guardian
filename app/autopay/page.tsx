@@ -4,13 +4,14 @@ import { useState } from "react";
 import { useGuardian } from "@/components/GuardianProvider";
 import { BackLink, Spinner } from "@/components/ui";
 import { toast } from "@/components/primitives";
+import { AUTONOMY_LEVELS, AUTONOMY_NAME, AUTOPAY_GUARD_DESC } from "@/lib/autonomy";
 import type { AutonomyLevel, PolicyVerdict } from "@/lib/types";
 
-const LEVELS: { value: AutonomyLevel; name: string; desc: string }[] = [
-  { value: "off", name: "Off", desc: "I’ll only remind you near the due date." },
-  { value: "ask", name: "Ask first", desc: "I line it up; you approve with a tap." },
-  { value: "auto", name: "Act for me", desc: "I pay on the due date — while your cushion holds." },
-];
+const LEVELS = AUTONOMY_LEVELS.map((value) => ({
+  value,
+  name: AUTONOMY_NAME[value],
+  desc: AUTOPAY_GUARD_DESC[value],
+}));
 
 export default function AutopayPage() {
   const { state, facts, loading, updateSettings, autopay } = useGuardian();

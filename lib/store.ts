@@ -1,12 +1,25 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ActionLogEntry, AppState, Card, Scenario } from "./types";
 
 /**
- * In-memory state store, seeded with the mock scenario from the spec.
+ * State store, seeded with the mock scenario from the spec.
  * Two seeds: "simple" (the original one-card story) and "messy" (the
  * addendum's multi-obligation profile that forces prioritisation).
- * No database — this is a prototype; a "Reset demo" action re-seeds it.
- * Kept on globalThis so it survives Next.js dev-server HMR reloads.
+ *
+ * CLIENT-CARRIED, REQUEST-SCOPED. On serverless hosts consecutive requests
+ * land on different instances (and every visitor would share one instance's
+ * memory), so server memory can't be the source of truth. The browser holds
+ * the snapshot (localStorage) and sends it with every API call; each route
+ * runs inside `runWithState()`, which scopes getState() to that request via
+ * AsyncLocalStorage. The mutated snapshot goes back in the response.
+ *
+ * Outside a request scope (scripts, a route that didn't opt in) getState()
+ * falls back to a process-global seed, kept on globalThis to survive HMR.
  */
+
+/** Bump when the seed shape changes — stale browser snapshots get re-seeded. */
+export const STATE_VERSION = 2;
+const MAX_LOG = 50;
 
 const CARD_A: Card = {
   id: "hdfc",
@@ -19,8 +32,11 @@ const CARD_A: Card = {
 
 function base(): Omit<AppState, "scenario" | "cards" | "emis"> {
   return {
+    version: STATE_VERSION,
+    rev: 0,
     user: { name: "George", age: 24, incomeBand: "₹55k/month", city: "Bengaluru" },
     onboarded: false,
+    bankLink: "seeded",
     primaryCardId: "hdfc",
     bank: {
       balance: 38_000, // salary landed on the 1st
@@ -36,7 +52,7 @@ function base(): Omit<AppState, "scenario" | "cards" | "emis"> {
   };
 }
 
-function seed(scenario: Scenario): AppState {
+export function seed(scenario: Scenario): AppState {
   if (scenario === "messy") {
     return {
       ...base(),
@@ -68,9 +84,45 @@ function seed(scenario: Scenario): AppState {
   return { ...base(), scenario: "simple", cards: [{ ...CARD_A }], emis: [] };
 }
 
+// ---------------------------------------------------------------------------
+// Request scope
+// ---------------------------------------------------------------------------
+
+const scope = new AsyncLocalStorage<{ state: AppState }>();
 const globalStore = globalThis as unknown as { __guardianState?: AppState };
 
+/**
+ * Loose shape check on a client snapshot. Money here is mocked and the demo
+ * drawer already lets anyone override balances, so this guards against stale
+ * or corrupt snapshots, not adversaries. Consent is still checked per request
+ * by the policy gate, never read from the snapshot.
+ */
+export function parseClientState(raw: unknown): AppState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Partial<AppState>;
+  if (s.version !== STATE_VERSION) return null;
+  if (s.scenario !== "simple" && s.scenario !== "messy") return null;
+  if (!Array.isArray(s.cards) || s.cards.length === 0) return null;
+  if (!Array.isArray(s.emis) || !Array.isArray(s.actionLog) || !Array.isArray(s.scheduled)) return null;
+  if (!s.bank || !s.settings || !s.demo || !s.score || !s.user || !s.autopay) return null;
+  if (typeof s.onboarded !== "boolean" || typeof s.rev !== "number") return null;
+  const okCard = (c: unknown) => {
+    const k = c as Card;
+    return !!k && typeof k.id === "string" && Number.isFinite(k.limit) && k.limit > 0 && Number.isFinite(k.balance);
+  };
+  if (!s.cards.every(okCard)) return null;
+  return structuredClone(s as AppState);
+}
+
+/** Run `fn` with getState() bound to the client's snapshot (or a fresh seed). */
+export function runWithState<T>(raw: unknown, fn: () => T): T {
+  const state = parseClientState(raw) ?? seed("simple");
+  return scope.run({ state }, fn);
+}
+
 export function getState(): AppState {
+  const scoped = scope.getStore();
+  if (scoped) return scoped.state;
   if (!globalStore.__guardianState) {
     globalStore.__guardianState = seed("simple");
   }
@@ -79,8 +131,17 @@ export function getState(): AppState {
 
 /** Re-seed, keeping the current scenario unless one is given. */
 export function resetState(scenario?: Scenario): AppState {
-  globalStore.__guardianState = seed(scenario ?? getState().scenario);
-  return globalStore.__guardianState;
+  const next = seed(scenario ?? getState().scenario);
+  next.rev = getState().rev + 1; // a reset is a write: it must win over stale reads
+  const scoped = scope.getStore();
+  if (scoped) scoped.state = next;
+  else globalStore.__guardianState = next;
+  return next;
+}
+
+/** Mark the current state as written, so the client prefers it over older reads. */
+export function touch(): void {
+  getState().rev += 1;
 }
 
 export function primaryCard(state: AppState): Card {
@@ -97,5 +158,7 @@ export function appendLog(entry: Omit<ActionLogEntry, "id">): ActionLogEntry {
   const state = getState();
   const full: ActionLogEntry = { id: `log-${Date.now()}-${logCounter++}`, ...entry };
   state.actionLog.unshift(full); // newest first
+  if (state.actionLog.length > MAX_LOG) state.actionLog.length = MAX_LOG;
+  state.rev += 1;
   return full;
 }

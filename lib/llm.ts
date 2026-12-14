@@ -9,11 +9,13 @@ import type { ExplainKind, Explanation, GuardianFacts, LlmSource } from "./types
  * `facts.display`, and a post-generation guard discards any response that
  * contains a number we didn't supply.
  *
- * Provider-agnostic behind LLM_PROVIDER:
- *   "ollama"   — local open model (recommended default: keyless, offline, free)
- *   "hf"       — Hugging Face Inference API (HF_API_TOKEN)
+ * Provider-agnostic. LLM_PROVIDER picks the first provider; any other
+ * provider with a key configured becomes a fallback, tried in order:
+ *   "groq"     — Groq (GROQ_API_KEY), default Llama 3.3 70B. Open model, fast.
+ *   "gemini"   — Google Gemini (GEMINI_API_KEY), OpenAI-compatible endpoint
+ *   "ollama"   — local open model (keyless, offline)
  *   "frontier" — Anthropic (ANTHROPIC_API_KEY) or OpenAI (OPENAI_API_KEY)
- *   unset      — deterministic templated explanation (zero-setup fallback)
+ *   unset      — auto: groq if its key is set, then gemini; else template
  *
  * Production intent: a small self-hosted open model for this high-volume
  * vernacular explanation workload (cost at scale + PII / RBI data
@@ -22,7 +24,7 @@ import type { ExplainKind, Explanation, GuardianFacts, LlmSource } from "./types
  * the app never blocks on the LLM.
  */
 
-const TIMEOUT_MS = 8_000;
+const TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 12_000;
 
 // ---------------------------------------------------------------------------
 // Deterministic templates — the zero-setup fallback AND the style anchor
@@ -38,15 +40,15 @@ function template(facts: GuardianFacts, kind: ExplainKind): string {
 
     case "recommendation": {
       if (!facts.bankDataAvailable) {
-        return `Your statement cuts in ${d.daysUntilStatement} and you’re using ${d.utilisation} of your limit — the bureau records that snapshot even if you pay in full later, which can cost you roughly ${d.scoreImpactBand} (an estimate, not a promise). Getting under 30% means paying ${d.paydownTo30}. I can’t see your bank balance right now, so I won’t suggest moving money on a guess — reconnect your bank and I’ll work out a safe amount.`;
+        return `Your statement cuts in ${d.daysUntilStatement} and you’re using ${d.utilisation} of your limit — the bureau records that snapshot even if you pay in full later, which can cost you ${d.scoreImpactBand} (an estimate, not a promise). Getting under 30% means paying ${d.paydownTo30}. I can’t see your bank balance right now, so I won’t suggest moving money on a guess — reconnect your bank and I’ll work out a safe amount.`;
       }
       if (facts.affordableNow <= 0) {
-        return `Your statement cuts in ${d.daysUntilStatement} and you’re using ${d.utilisation} of your limit — the bureau records that snapshot even if you pay in full later, which can cost you roughly ${d.scoreImpactBand} (an estimate, not a promise). Getting under 30% means paying ${d.paydownTo30}, but right now everything in your bank is spoken for by your ${d.safetyBuffer} essentials cushion — so I won’t suggest moving money you need to live on. The moment salary lands, I’ll flag the safe amount.`;
+        return `Your statement cuts in ${d.daysUntilStatement} and you’re using ${d.utilisation} of your limit — the bureau records that snapshot even if you pay in full later, which can cost you ${d.scoreImpactBand} (an estimate, not a promise). Getting under 30% means paying ${d.paydownTo30}, but right now everything in your bank is spoken for by your ${d.safetyBuffer} essentials cushion — so I won’t suggest moving money you need to live on. The moment salary lands, I’ll flag the safe amount.`;
       }
       if (!facts.splitRequired) {
-        return `Your statement cuts in ${d.daysUntilStatement}. You’re using ${d.utilisation} of your limit, and the bureau records that snapshot even though you’ll pay it off later — that can cost you roughly ${d.scoreImpactBand} (an estimate, not a promise). Paying ${d.paydownTo30} now gets you under 30% and keeps your ${d.safetyBuffer} cushion intact. Want me to do it?`;
+        return `Your statement cuts in ${d.daysUntilStatement}. You’re using ${d.utilisation} of your limit, and the bureau records that snapshot even though you’ll pay it off later — that can cost you ${d.scoreImpactBand} (an estimate, not a promise). Paying ${d.paydownTo30} now gets you under 30% and keeps your ${d.safetyBuffer} cushion intact. Want me to do it?`;
       }
-      return `Your statement cuts in ${d.daysUntilStatement}. You’re using ${d.utilisation} of your limit, and the bureau records that snapshot even though you’ll pay it off later — that can cost you roughly ${d.scoreImpactBand} (an estimate, not a promise). To get under 30% you’d pay ${d.paydownTo30}, but I’d only move ${d.affordableNow} now so you keep a ${d.safetyBuffer} cushion for essentials, then ${d.shortfall} on ${d.dueDate} with your due amount. Want me to do the ${d.affordableNow} now?`;
+      return `Your statement cuts in ${d.daysUntilStatement}. You’re using ${d.utilisation} of your limit, and the bureau records that snapshot even though you’ll pay it off later — that can cost you ${d.scoreImpactBand} (an estimate, not a promise). To get under 30% you’d pay ${d.paydownTo30}, but I’d only move ${d.affordableNow} now so you keep a ${d.safetyBuffer} cushion for essentials, then ${d.shortfall} on ${d.dueDate} with your due amount. Want me to do the ${d.affordableNow} now?`;
     }
 
     case "action-summary":
@@ -131,17 +133,137 @@ export interface ProviderMessage {
   content: string;
 }
 
-async function callOllama(messages: ProviderMessage[], maxTokens: number, temperature: number): Promise<string> {
-  const model = process.env.OLLAMA_MODEL || "llama3.2";
+type Provider = Exclude<LlmSource, "template">;
+
+interface CallOpts {
+  maxTokens: number;
+  temperature: number;
+  /** ask for a single JSON object (chat tool protocol) where supported */
+  json?: boolean;
+}
+
+const GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile";
+const GEMINI_DEFAULT_MODEL = "gemini-2.5-flash";
+
+function geminiKey(): string | undefined {
+  return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+}
+
+/** The model id a provider will use — for provenance labels and diagnostics. */
+export function modelFor(provider: Provider): string {
+  switch (provider) {
+    case "groq":
+      return process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL;
+    case "gemini":
+      return process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL;
+    case "ollama":
+      return process.env.OLLAMA_MODEL || "llama3.2";
+    case "frontier":
+      return process.env.ANTHROPIC_API_KEY
+        ? process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001"
+        : process.env.OPENAI_MODEL || "gpt-4o-mini";
+  }
+}
+
+export function keyPresent(provider: Provider): boolean {
+  switch (provider) {
+    case "groq":
+      return Boolean(process.env.GROQ_API_KEY);
+    case "gemini":
+      return Boolean(geminiKey());
+    case "ollama":
+      return true; // keyless
+    case "frontier":
+      return Boolean(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY);
+  }
+}
+
+const PROVIDERS: Provider[] = ["groq", "gemini", "ollama", "frontier"];
+
+/**
+ * Ordered provider chain. An explicit LLM_PROVIDER goes first; every other
+ * keyed cloud provider (groq, gemini) follows as a fallback. With nothing
+ * set, auto-detect from whichever key exists. Empty chain → template.
+ */
+export function resolveProviders(): Provider[] {
+  const explicit = process.env.LLM_PROVIDER as LlmSource | undefined;
+  if (explicit === "template") return [];
+  const chain: Provider[] = [];
+  if (explicit && PROVIDERS.includes(explicit as Provider)) chain.push(explicit as Provider);
+  for (const p of ["groq", "gemini"] as const) {
+    if (!chain.includes(p) && keyPresent(p)) chain.push(p);
+  }
+  return chain;
+}
+
+async function callOpenAICompatible(
+  url: string,
+  key: string,
+  model: string,
+  messages: ProviderMessage[],
+  opts: CallOpts,
+  extra: Record<string, unknown> = {}
+): Promise<string> {
+  const res = await timedFetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      model,
+      messages,
+      max_tokens: opts.maxTokens,
+      temperature: opts.temperature,
+      ...(opts.json ? { response_format: { type: "json_object" } } : {}),
+      ...extra,
+    }),
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => "")).slice(0, 200);
+    throw new Error(`${new URL(url).host} ${res.status}${detail ? `: ${detail}` : ""}`);
+  }
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content ?? "";
+}
+
+function callGroq(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) throw new Error("GROQ_API_KEY missing");
+  return callOpenAICompatible(
+    "https://api.groq.com/openai/v1/chat/completions",
+    key,
+    modelFor("groq"),
+    messages,
+    opts
+  );
+}
+
+function callGemini(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+  const key = geminiKey();
+  if (!key) throw new Error("GEMINI_API_KEY missing");
+  const model = modelFor("gemini");
+  // 2.5-series models think by default; this short-form workload doesn't
+  // need it, and thinking time eats the timeout budget.
+  const extra = model.startsWith("gemini-2.5") ? { reasoning_effort: "none" } : {};
+  return callOpenAICompatible(
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    key,
+    model,
+    messages,
+    opts,
+    extra
+  );
+}
+
+async function callOllama(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
   const base = process.env.OLLAMA_BASE_URL || "http://localhost:11434";
   const res = await timedFetch(`${base}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model,
+      model: modelFor("ollama"),
       messages,
       stream: false,
-      options: { temperature, num_predict: maxTokens },
+      ...(opts.json ? { format: "json" } : {}),
+      options: { temperature: opts.temperature, num_predict: opts.maxTokens },
     }),
   });
   if (!res.ok) throw new Error(`ollama ${res.status}`);
@@ -149,24 +271,7 @@ async function callOllama(messages: ProviderMessage[], maxTokens: number, temper
   return data.message?.content ?? "";
 }
 
-async function callHuggingFace(messages: ProviderMessage[], maxTokens: number, temperature: number): Promise<string> {
-  const token = process.env.HF_API_TOKEN;
-  if (!token) throw new Error("HF_API_TOKEN missing");
-  const model = process.env.HF_MODEL || "meta-llama/Llama-3.3-70B-Instruct";
-  const res = await timedFetch("https://router.huggingface.co/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature }),
-  });
-  if (!res.ok) throw new Error(`hf ${res.status}`);
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? "";
-}
-
-async function callFrontier(messages: ProviderMessage[], maxTokens: number, temperature: number): Promise<string> {
+async function callFrontier(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
   if (process.env.ANTHROPIC_API_KEY) {
     // Anthropic takes the system prompt as a top-level param.
     const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
@@ -179,9 +284,9 @@ async function callFrontier(messages: ProviderMessage[], maxTokens: number, temp
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001",
-        max_tokens: maxTokens,
-        temperature,
+        model: modelFor("frontier"),
+        max_tokens: opts.maxTokens,
+        temperature: opts.temperature,
         system: system || undefined,
         messages: rest,
       }),
@@ -191,45 +296,80 @@ async function callFrontier(messages: ProviderMessage[], maxTokens: number, temp
     return data.content?.[0]?.text ?? "";
   }
   if (process.env.OPENAI_API_KEY) {
-    const res = await timedFetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        max_tokens: maxTokens,
-        temperature,
-        messages,
-      }),
-    });
-    if (!res.ok) throw new Error(`openai ${res.status}`);
-    const data = await res.json();
-    return data.choices?.[0]?.message?.content ?? "";
+    return callOpenAICompatible(
+      "https://api.openai.com/v1/chat/completions",
+      process.env.OPENAI_API_KEY,
+      modelFor("frontier"),
+      messages,
+      opts
+    );
   }
   throw new Error("no frontier key configured");
 }
 
+function callProvider(provider: Provider, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+  switch (provider) {
+    case "groq":
+      return callGroq(messages, opts);
+    case "gemini":
+      return callGemini(messages, opts);
+    case "ollama":
+      return callOllama(messages, opts);
+    case "frontier":
+      return callFrontier(messages, opts);
+  }
+}
+
+export interface RawChatResult {
+  text: string;
+  source: Provider;
+  model: string;
+}
+
 /**
- * One raw model call to whichever provider LLM_PROVIDER selects.
- * Returns null when no provider is configured — callers must degrade
- * gracefully (template / canned). Throws on provider errors so callers
- * can decide; reasoning <think> blocks are always stripped.
+ * One raw model call, walking the provider chain until one answers.
+ * Returns null when no provider is configured — callers degrade gracefully
+ * (template / canned). Throws only when EVERY configured provider failed.
+ * Reasoning <think> blocks are always stripped.
  */
 export async function rawChat(
   messages: ProviderMessage[],
   maxTokens = 400,
-  temperature = 0.4
-): Promise<{ text: string; source: LlmSource } | null> {
-  const provider = process.env.LLM_PROVIDER as LlmSource | undefined;
-  if (!provider || provider === "template") return null;
-  let text: string;
-  if (provider === "ollama") text = await callOllama(messages, maxTokens, temperature);
-  else if (provider === "hf") text = await callHuggingFace(messages, maxTokens, temperature);
-  else if (provider === "frontier") text = await callFrontier(messages, maxTokens, temperature);
-  else return null;
-  return { text: text.replace(/<think>[\s\S]*?<\/think>/g, "").trim(), source: provider };
+  temperature = 0.4,
+  json = false
+): Promise<RawChatResult | null> {
+  const chain = resolveProviders();
+  if (chain.length === 0) return null;
+  let lastErr: unknown;
+  for (const provider of chain) {
+    try {
+      const text = await callProvider(provider, messages, { maxTokens, temperature, json });
+      return {
+        text: text.replace(/<think>[\s\S]*?<\/think>/g, "").trim(),
+        source: provider,
+        model: modelFor(provider),
+      };
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[llm] ${provider} failed:`, err instanceof Error ? err.message : err);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/** One minimal live call to a provider, for /api/llm-status?probe=1. */
+export async function probeProvider(provider: Provider): Promise<{ ok: boolean; detail: string }> {
+  if (!keyPresent(provider)) return { ok: false, detail: `${provider}: key missing` };
+  try {
+    const text = await callProvider(
+      provider,
+      [{ role: "user", content: "Reply with the single word: ok" }],
+      { maxTokens: 5, temperature: 0 }
+    );
+    return { ok: true, detail: `${provider} responded (${JSON.stringify(text.trim().slice(0, 20))})` };
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,26 +385,30 @@ export async function explain(
     return { text: template(facts, kind), source: "template" };
   }
 
-  const fallback: Explanation = { text: template(facts, kind), source: "template" };
+  const fallback = (reason: Explanation["fallback"]): Explanation => ({
+    text: template(facts, kind),
+    source: "template",
+    fallback: reason,
+  });
 
   try {
     const result = await rawChat([{ role: "user", content: systemPrompt(facts, kind) }], 300);
-    if (!result) return fallback;
-    const { text, source } = result;
+    if (!result) return fallback("no-provider");
+    const { text, source, model } = result;
     // Guard: empty, rambling, or containing numbers we didn't supply → template.
     if (!text || text.length > 900 || violatesNumberGuard(text, facts)) {
       console.warn(
         `[llm] ${source} response discarded by output guard (empty/too long/unsupplied number) — serving template`
       );
-      return fallback;
+      return fallback("guard");
     }
-    return { text, source };
+    return { text, source, model };
   } catch (err) {
     // Never block the product on the model — but say why in the server logs.
     console.warn(
       `[llm] provider call failed — serving template:`,
       err instanceof Error ? err.message : err
     );
-    return fallback;
+    return fallback("provider-error");
   }
 }

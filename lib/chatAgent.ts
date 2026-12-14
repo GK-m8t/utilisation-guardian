@@ -1,12 +1,14 @@
 import { rawChat, type ProviderMessage } from "./llm";
 import { extractNumericTokens, screenChatMessage, verifyChatAnswer } from "./policy";
 import { getTool, toolCatalog, TOOLS } from "./tools";
-import { dayLabel } from "./format";
+import { extractConstraints, hasConstraints, type Constraints } from "./constraints";
+import { dayLabel, inr } from "./format";
 import type {
   ActionProposal,
   AppState,
   ChatMessage,
   ChatReply,
+  LlmFallback,
   ToolTrace,
 } from "./types";
 
@@ -27,8 +29,21 @@ import type {
  */
 
 const MAX_TOOL_CALLS = 6;
+/** Whole-turn budget: past this, serve the grounded canned answer. */
+const TURN_DEADLINE_MS = 25_000;
 
-function systemPrompt(state: AppState): string {
+function constraintsLine(c: Constraints): string {
+  if (!hasConstraints(c) && !c.missingAmountFor) return "";
+  const parts: string[] = [];
+  if (c.reserves.length)
+    parts.push(`money held back: ${c.reserves.map((r) => `${inr(r.amount)} (${r.reason})`).join(", ")}`);
+  if (c.obligations.length)
+    parts.push(`extra bills they mentioned: ${c.obligations.map((o) => `${o.name} ${inr(o.amount)}`).join(", ")}`);
+  if (c.missingAmountFor) parts.push(`they just mentioned a ${c.missingAmountFor} but gave no amount`);
+  return `CONSTRAINTS THE USER STATED IN THIS CHAT (still in force; the tools already apply them): ${parts.join("; ")}.`;
+}
+
+function systemPrompt(state: AppState, constraints: Constraints): string {
   // Deliberately number-free: the model must fetch every figure via tools.
   const cards = state.cards.map((c) => `${c.id} (${c.issuer})`).join(", ");
   const emis = state.emis.length
@@ -37,6 +52,7 @@ function systemPrompt(state: AppState): string {
   return [
     `You are Utilisation Guardian, a warm, plain-English credit copilot for ${state.user.name}, a first-time cardholder in ${state.user.city}. Today is ${dayLabel(state.demo.monthLabel, state.demo.today)}.`,
     `Their cards: ${cards}. EMIs: ${emis}. Primary card: ${state.primaryCardId}.`,
+    constraintsLine(constraints),
     "",
     "HARD RULES:",
     "- You know NO numbers. For ANY numeric or factual claim (balances, dates, utilisation, score impact, plans), call a tool first and repeat its figures verbatim.",
@@ -49,6 +65,8 @@ function systemPrompt(state: AppState): string {
     "- A credit-limit increase is never 'more money to spend'.",
     "- You cannot move money. If the user wants to act, call proposeAction — it gives them a review button; never claim you executed anything.",
     "- Only credit/card/payment topics. Refuse anything else in one polite line.",
+    "- Constraints the user stated earlier (money to hold back, new bills like a phone EMI) still apply on every turn. For plans, call buildPlan — it applies them — and say how they changed the plan.",
+    "- If the user mentions a new bill without an amount, ask for the amount and due date in one line instead of planning around a guess.",
     "",
     "TOOLS:",
     toolCatalog(),
@@ -85,15 +103,22 @@ function parseModelTurn(
   return null;
 }
 
-function summarizeResult(result: unknown): string {
-  const s = JSON.stringify(result);
-  return s.length > 140 ? `${s.slice(0, 137)}…` : s;
+function summarizeResult(name: string, result: unknown): string {
+  try {
+    const s = getTool(name)?.summarize(result as Record<string, unknown>);
+    if (s) return s;
+  } catch {
+    // fall through to the raw summary
+  }
+  const raw = JSON.stringify(result);
+  return raw.length > 140 ? `${raw.slice(0, 137)}…` : raw;
 }
 
 interface TurnContext {
   trace: ToolTrace[];
   allowed: Set<string>;
   proposal?: ActionProposal;
+  constraints: Constraints;
 }
 
 function execTool(
@@ -105,8 +130,8 @@ function execTool(
   const tool = getTool(name);
   if (!tool) return { error: `unknown tool "${name}" — valid: ${TOOLS.map((t) => t.name).join(", ")}` };
   try {
-    const result = tool.run(state, args ?? {});
-    ctx.trace.push({ tool: name, args: args ?? {}, resultSummary: summarizeResult(result) });
+    const result = tool.run(state, args ?? {}, ctx.constraints);
+    ctx.trace.push({ tool: name, label: tool.label, args: args ?? {}, resultSummary: summarizeResult(name, result) });
     for (const n of extractNumericTokens(JSON.stringify(result))) ctx.allowed.add(n);
     const maybe = result as { proposal?: ActionProposal };
     if (name === "proposeAction" && maybe.proposal) ctx.proposal = maybe.proposal;
@@ -116,8 +141,31 @@ function execTool(
   }
 }
 
+/** Drop user-declared bills that are really ones we already track (e.g. "my loan EMI"). */
+function conversationConstraints(state: AppState, messages: ChatMessage[]): Constraints {
+  const c = extractConstraints(messages);
+  const known = state.emis.map((e) => e.name.toLowerCase());
+  const isKnown = (name: string) => {
+    const word = name.toLowerCase().replace(/ emi$/, "");
+    return known.some((k) => k.includes(word));
+  };
+  return {
+    ...c,
+    obligations: c.obligations.filter((o) => !isKnown(o.name)),
+    missingAmountFor: c.missingAmountFor && !isKnown(c.missingAmountFor) ? c.missingAmountFor : undefined,
+  };
+}
+
 export async function runChat(state: AppState, messages: ChatMessage[]): Promise<ChatReply> {
   const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  const constraints = conversationConstraints(state, messages);
+  // Did THIS turn add or change a constraint? (drives the "re-planned" answer)
+  const lastUserIdx = messages.map((m) => m.role).lastIndexOf("user");
+  const before = conversationConstraints(state, messages.slice(0, lastUserIdx));
+  const key = (c: Constraints) => JSON.stringify([c.reserves, c.obligations]);
+  const changed = key(constraints) !== key(before);
+  const canned = (fallback: LlmFallback) =>
+    cannedAnswer(state, lastUser, constraints, changed, fallback);
 
   // Guardrail 1: cheap scope screen — no tokens spent on out-of-scope asks.
   const scope = screenChatMessage(lastUser);
@@ -125,7 +173,7 @@ export async function runChat(state: AppState, messages: ChatMessage[]): Promise
     return { text: scope.refusal!, source: "canned", trace: [] };
   }
 
-  const ctx: TurnContext = { trace: [], allowed: new Set() };
+  const ctx: TurnContext = { trace: [], allowed: new Set(), constraints };
   // Quoting the conversation back is always safe: the user's own numbers,
   // and figures the assistant already stated (those passed the guard when
   // first produced, i.e. they trace to a tool result transitively).
@@ -134,7 +182,7 @@ export async function runChat(state: AppState, messages: ChatMessage[]): Promise
   }
 
   const convo: ProviderMessage[] = [
-    { role: "system", content: systemPrompt(state) },
+    { role: "system", content: systemPrompt(state, constraints) },
     // Tool memory: replay what the assistant checked on earlier turns, so
     // "did you check X?" gets a real answer instead of a re-statement.
     ...messages.map((m) => ({
@@ -146,12 +194,17 @@ export async function runChat(state: AppState, messages: ChatMessage[]): Promise
     })),
   ];
 
+  const startedAt = Date.now();
   try {
     let guardRetries = 0;
     let retriedDeferral = false;
     for (let step = 0; step <= MAX_TOOL_CALLS + 2; step++) {
-      const result = await rawChat(convo, 700, 0.3);
-      if (result === null) return cannedAnswer(state, lastUser); // no provider configured
+      if (Date.now() - startedAt > TURN_DEADLINE_MS) {
+        console.warn("[chat] turn deadline passed — serving canned answer");
+        return canned("timeout");
+      }
+      const result = await rawChat(convo, 700, 0.3, true);
+      if (result === null) return canned("no-provider");
 
       const turn = parseModelTurn(result.text);
       if (!turn) {
@@ -221,16 +274,22 @@ export async function runChat(state: AppState, messages: ChatMessage[]): Promise
           continue;
         }
         console.warn(`[chat] number guard tripped ${guardRetries + 1}x (${verdict.offending.join(", ")}) — serving canned answer`);
-        return cannedAnswer(state, lastUser);
+        return canned("guard");
       }
 
-      return { text: answer, source: result.source, trace: ctx.trace, actionProposal: ctx.proposal };
+      return {
+        text: answer,
+        source: result.source,
+        model: result.model,
+        trace: ctx.trace,
+        actionProposal: ctx.proposal,
+      };
     }
     console.warn("[chat] turn budget exhausted — serving canned answer");
-    return cannedAnswer(state, lastUser);
+    return canned("guard");
   } catch (err) {
     console.warn("[chat] provider failed — serving canned answer:", err instanceof Error ? err.message : err);
-    return cannedAnswer(state, lastUser);
+    return canned("provider-error");
   }
 }
 
@@ -245,8 +304,14 @@ export async function runChat(state: AppState, messages: ChatMessage[]): Promise
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ToolJson = Record<string, any>;
 
-function cannedAnswer(state: AppState, question: string): ChatReply {
-  const ctx: TurnContext = { trace: [], allowed: new Set() };
+function cannedAnswer(
+  state: AppState,
+  question: string,
+  constraints: Constraints,
+  constraintsChanged: boolean,
+  fallback: LlmFallback
+): ChatReply {
+  const ctx: TurnContext = { trace: [], allowed: new Set(), constraints };
   const q = question.toLowerCase();
   const call = (name: string, args: Record<string, unknown> = {}) =>
     execTool(state, name, args, ctx).result as ToolJson;
@@ -254,27 +319,54 @@ function cannedAnswer(state: AppState, question: string): ChatReply {
   const reply = (text: string): ChatReply => ({
     text,
     source: "canned",
+    fallback,
     trace: ctx.trace,
     actionProposal: ctx.proposal,
   });
 
-  // "I need ₹10k for rent" → re-plan with a reserve.
-  const reserveMatch = q.match(/(?:need|keep|hold|set aside|reserve).{0,24}?₹?\s?(\d[\d,]*)\s*(k)?/);
-  if (reserveMatch && /rent|need|keep|aside|reserve/.test(q)) {
-    const amount = Number(reserveMatch[1].replaceAll(",", "")) * (reserveMatch[2] ? 1000 : 1);
-    const plan = call("buildPlan", { reserves: [{ amount, reason: "held back for you" }] });
+  const held = constraints.reserves;
+  const heldNote = held.length
+    ? ` I’m still holding back ${held.map((r) => `${inr(r.amount)} for ${r.reason}`).join(" and ")}.`
+    : "";
+
+  // A new bill with no amount: ask, don't plan around a guess.
+  if (constraints.missingAmountFor) {
+    const obligations = call("getObligations");
     return reply(
-      `Understood — I’ve set that aside and re-planned. With ${plan.deployableToday} left to work with: ${formatSteps(plan)} Your ${plan.cushionUntouched} cushion stays untouched on top of what you’re holding back.`
+      `Got it — a ${constraints.missingAmountFor} goes ahead of the card, because a missed EMI hurts far more than high utilisation. How much is it, and when is it due? Right now ${obligations.deployableToday} is safe to move.${heldNote}`
+    );
+  }
+
+  const planAnswer = (lead: (plan: ToolJson) => string) => {
+    const plan = call("buildPlan", {});
+    const untouched = plan.leftUnpaidDeliberately?.length
+      ? ` ${plan.leftUnpaidDeliberately.map((u: ToolJson) => `${u.card} stays untouched at ${u.utilisation} — ${u.why}.`).join(" ")}`
+      : "";
+    return reply(`${lead(plan)} ${formatSteps(plan)}${untouched}${heldNote}`.trim());
+  };
+
+  // "I need ₹10k for rent" / "phone EMI of ₹3,000" → re-plan with everything stated so far.
+  if (constraintsChanged) {
+    return planAnswer(
+      (plan) =>
+        `Understood — I’ve re-planned with that. ${plan.deployableToday} is left to work with, and your ${plan.cushionUntouched} cushion stays untouched. Here’s the plan:`
     );
   }
 
   if (/pay (it|this|that) down|go ahead|do it|yes.*pay|pay now/.test(q)) {
-    const obligations = call("getObligations");
-    const deployableStr = String(obligations.deployableToday);
-    const amount = Number(deployableStr.replace(/[₹,]/g, ""));
+    // Propose the card step of the constrained plan — not the raw deployable.
+    const plan = call("buildPlan", {});
+    const cardStep = (plan.steps as ToolJson[]).find((st) => String(st.pay).includes(state.cards.find((c) => c.id === state.primaryCardId)?.issuer ?? "@@"));
+    const amountStr = String(cardStep?.amount ?? "₹0");
+    const amount = Number(amountStr.replace(/[₹,]/g, ""));
+    if (amount <= 0) {
+      return reply(
+        `Right now there’s nothing I can safely move to the card once your cushion${held.length ? " and what you’re holding back" : ""} are protected — so I won’t propose a payment.${heldNote}`
+      );
+    }
     call("proposeAction", { type: "paydown", cardId: state.primaryCardId, amount });
     return reply(
-      `Happy to — but money only moves with your explicit yes. I’ve prepared the ${deployableStr} paydown for review; approve it on the consent screen and I’ll do the rest.`
+      `Happy to — but money only moves with your explicit yes. I’ve prepared the ${amountStr} paydown for review; approve it on the consent screen and I’ll do the rest.${heldNote}`
     );
   }
 
@@ -289,7 +381,7 @@ function cannedAnswer(state: AppState, question: string): ChatReply {
           sim.affordableWithoutBreachingCushion
             ? `safely within your means (${sim.maxSafeToday} is the most you could move without touching your ${sim.cushionProtected} cushion)`
             : `though that would dip into your ${sim.cushionProtected} cushion — ${sim.maxSafeToday} is the most I'd move`
-        }. Every bit under the snapshot helps, even if you don't reach 30%.`
+        }. Every bit under the snapshot helps, even if you don't reach 30%.${heldNote}`
       );
     }
   }
@@ -305,7 +397,7 @@ function cannedAnswer(state: AppState, question: string): ChatReply {
     const timing = call("getStatementTiming", {});
     const obligations = call("getObligations");
     return reply(
-      `Before ${timing.statementDate} — that's ${timing.daysUntilStatement} days away, when the bureau takes its snapshot. You can safely move ${obligations.deployableToday} today. Paying only by the ${timing.dueDate} due date avoids fees, but it's after the snapshot, so it won't protect your score.`
+      `Before ${timing.statementDate} — that's ${timing.daysUntilStatement} days away, when the bureau takes its snapshot. You can safely move ${obligations.deployableToday} today. Paying only by the ${timing.dueDate} due date avoids fees, but it's after the snapshot, so it won't protect your score.${heldNote}`
     );
   }
 
@@ -314,11 +406,11 @@ function cannedAnswer(state: AppState, question: string): ChatReply {
     const util = call("getUtilisation", {});
     const impact = call("projectScoreImpact", { utilisationPct: parseInt(String(util.utilisation)) });
     return reply(
-      `Paying in full protects you from interest — but not from the snapshot. ${timing.snapshotFact} Yours cuts on ${timing.statementDate}, and right now it would record ${util.utilisation} of your ${util.limit} limit. That's roughly ${impact.impactBand}. Getting the balance down before ${timing.statementDate} is what changes the story.`
+      `Paying in full protects you from interest — but not from the snapshot. ${timing.snapshotFact} Yours cuts on ${timing.statementDate}, and right now it would record ${util.utilisation} of your ${util.limit} limit. That puts ${impact.impactBand}. Getting the balance down before ${timing.statementDate} is what changes the story.`
     );
   }
 
-  if (/loan|eligib|borrow/.test(q)) {
+  if (/loan|eligib|borrow/.test(q) && !/\bemi\b/.test(q)) {
     const signal = call("loanEligibilitySignal");
     return reply(
       `Honest answer: it's "${signal.signalNow}" right now — ${signal.reasons.join("; ")}. ${signal.ifReportedUnder30.note}. That's a directional read from your data, not a promise — the lender decides.`
@@ -333,26 +425,29 @@ function cannedAnswer(state: AppState, question: string): ChatReply {
     );
   }
 
-  if (/which card|first|priorit|plan|emi|skip/.test(q)) {
-    const plan = call("buildPlan", {});
-    return reply(
-      `Here's the order that protects you most with the ${plan.deployableToday} you can safely move: ${formatSteps(plan)}${
-        plan.leftUnpaidDeliberately?.length
-          ? ` ${plan.leftUnpaidDeliberately.map((u: ToolJson) => `${u.card} stays untouched at ${u.utilisation} — ${u.why}.`).join(" ")}`
-          : ""
-      }`
+  if (/which card|first|priorit|plan|emi|skip|re-?plan|everything/.test(q) || hasConstraints(constraints)) {
+    return planAnswer((plan) =>
+      (plan.steps as ToolJson[]).length > 1
+        ? `Here's the order that protects you most with the ${plan.deployableToday} you can safely move:`
+        : `With the ${plan.deployableToday} you can safely move,`
     );
   }
 
   // Default: a grounded overview.
   const obligations = call("getObligations");
   return reply(
-    `Here's where you stand: ${obligations.deployableToday} can move safely today (bank ${obligations.bankBalance}, cushion ${obligations.safetyCushion} protected). Ask me things like "why does this matter if I pay in full?", "which card should I pay first?", or "will this help me get a loan?" — I'll work it out from your actual data.`
+    `Here's where you stand: ${obligations.deployableToday} can move safely today (bank ${obligations.bankBalance}, cushion ${obligations.safetyCushion} protected). Ask me things like "why does this matter if I pay in full?", "which card should I pay first?", or "will this help me get a loan?" — I'll work it out from your actual data.${heldNote}`
   );
 }
 
 function formatSteps(plan: ToolJson): string {
-  return (plan.steps as ToolJson[])
-    .map((s) => `${s.order}) ${s.amount} to ${s.pay} — ${s.why}.`)
-    .join(" ");
+  const steps = plan.steps as ToolJson[];
+  if (steps.length === 0) {
+    return "there’s nothing I can safely move right now without touching your cushion or what you’re holding back.";
+  }
+  if (steps.length === 1) {
+    const st = steps[0];
+    return `put ${st.amount} on the ${st.pay} — ${st.why}.`;
+  }
+  return steps.map((st) => `${st.order}) ${st.amount} to ${st.pay} — ${st.why}.`).join(" ");
 }

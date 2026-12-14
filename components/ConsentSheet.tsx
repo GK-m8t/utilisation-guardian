@@ -126,7 +126,13 @@ export function ConsentSheet() {
   }
 
   /* ——— paydown ——— */
+  // A chat proposal can carry its own amount (e.g. a re-plan around rent):
+  // every figure on the sheet must describe the amount that will actually move.
   const amount = sheet.amount ?? facts.affordableNow;
+  const isDefault = amount === facts.affordableNow;
+  const amountLabel = `₹${new Intl.NumberFormat("en-IN").format(amount)}`;
+  const card = state.cards.find((c) => c.id === state.primaryCardId) ?? state.cards[0];
+  const afterPct = `${Math.round((Math.max(0, card.balance - amount) / card.limit) * 100)}%`;
   const bank = state.bank.balance ?? 0;
   const moveShare = bank > 0 ? Math.min(1, amount / bank) : 0;
 
@@ -134,13 +140,13 @@ export function ConsentSheet() {
     <Sheet open onClose={close} label="Confirm the paydown">
       <div className="flex items-baseline justify-between">
         <h2 className="serif text-[20px] text-cream">Move to your card</h2>
-        <p className="figure text-[26px] text-gold">{facts.display.affordableNow}</p>
+        <p className="figure text-[26px] text-gold">{amountLabel}</p>
       </div>
 
       {/* the split, compact */}
       <div className="mt-3.5 flex flex-col gap-1.5">
-        <Row left="Today — before the statement" right={facts.display.affordableNow} sub={`snapshot drops to ${facts.display.utilisationAfterNow}`} />
-        {facts.splitRequired && (
+        <Row left="Today — before the statement" right={amountLabel} sub={`snapshot drops to ${afterPct}`} />
+        {facts.splitRequired && isDefault && (
           <Row left={`${facts.dueDate} — with your due payment`} right={facts.display.shortfall} sub="after salary lands" />
         )}
       </div>
@@ -182,10 +188,10 @@ export function ConsentSheet() {
         <div className="mt-4">
           {phase === "working" ? (
             <div className="pending flex h-[60px] w-full items-center justify-center gap-2 rounded-2xl border border-(--hairline-strong) text-[14px] text-cream-2">
-              <Spinner /> Moving {facts.display.affordableNow}…
+              <Spinner /> Moving {amountLabel}…
             </div>
           ) : (
-            <SlideToConfirm label={`Slide to move ${facts.display.affordableNow}`} onConfirm={() => runPaydown(amount)} disabled={amount <= 0} />
+            <SlideToConfirm label={`Slide to move ${amountLabel}`} onConfirm={() => runPaydown(amount)} disabled={amount <= 0} />
           )}
         </div>
       )}

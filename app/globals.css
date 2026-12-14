@@ -42,6 +42,31 @@
 
 html {
   background: var(--color-ink);
+  color-scheme: dark; /* dark native scrollbars and form controls */
+}
+
+/* the phone frame's scroll area: thin, dark, never a white gutter */
+.phone-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--hairline-strong) transparent;
+}
+.phone-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.phone-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.phone-scroll::-webkit-scrollbar-thumb {
+  background: var(--hairline-strong);
+  border-radius: 999px;
+}
+@media (max-width: 639px) {
+  .phone-scroll {
+    scrollbar-width: none;
+  }
+  .phone-scroll::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 body {
@@ -120,6 +145,11 @@ body {
 .btn-gold:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+/* a button that is busy, not unavailable: keep its label readable */
+.btn-gold.pending:disabled {
+  opacity: 0.9;
+  cursor: progress;
 }
 
 .btn-quiet {

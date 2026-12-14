@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
+import { respond, withState } from "@/lib/respond";
 import { checkPolicy } from "@/lib/policy";
 import { evaluate } from "@/lib/rulesEngine";
 import { appendLog, getState, primaryCard } from "@/lib/store";
@@ -18,7 +19,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  *    the rest. Never silent, never below the buffer.
  */
 export async function POST(req: NextRequest) {
-  const body = await req.json().catch(() => ({}));
+  return withState(req, (body) => handle(body));
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function handle(body: Record<string, any>) {
   const intent = body?.intent === "simulate-due-date" ? "simulate-due-date" : "arm";
   const consent = body?.consent === true;
 
@@ -31,7 +36,7 @@ export async function POST(req: NextRequest) {
     const verdict = checkPolicy(state, { type: "autopay", consent, initiator: "user" });
     if (!verdict.allow) {
       appendLog({ date: today, type: "policy-deny", note: `Blocked arming autopay — ${verdict.reason}` });
-      return NextResponse.json({ ok: false, verdict }, { status: 403 });
+      return respond({ ok: false, verdict }, { status: 403 });
     }
     await sleep(900);
     state.autopay = {
@@ -43,12 +48,12 @@ export async function POST(req: NextRequest) {
       type: "autopay-arm",
       note: `Autopay armed for the ${card.issuer} card: ${state.autopay.note}`,
     });
-    return NextResponse.json({ ok: true, verdict, entry, state });
+    return respond({ ok: true, verdict, entry });
   }
 
   // ---- simulate-due-date ----
   if (!state.autopay.armed) {
-    return NextResponse.json(
+    return respond(
       { ok: false, error: "Autopay isn’t armed yet — arm it first." },
       { status: 400 }
     );
@@ -56,7 +61,7 @@ export async function POST(req: NextRequest) {
 
   const statementAmount = card.balance; // mock: the bill equals today's balance
   if (statementAmount <= 0) {
-    return NextResponse.json(
+    return respond(
       { ok: false, error: "Nothing to pay — the card balance is already zero." },
       { status: 400 }
     );
@@ -89,7 +94,7 @@ export async function POST(req: NextRequest) {
       type: "policy-deny",
       note: `Autopay held back a ${inr(statementAmount)} payment — ${verdict.reason}`,
     });
-    return NextResponse.json({ ok: false, verdict }, { status: 403 });
+    return respond({ ok: false, verdict }, { status: 403 });
   }
 
   // --- Due-date debit: sandbox payment object + simulated settlement ---
@@ -114,5 +119,5 @@ export async function POST(req: NextRequest) {
       : `Autopay paid your ${inr(amountPaid)} ${card.issuer} bill on ${facts.dueDate}, cushion intact. Utilisation ${pct(before)} → ${pct(after)}.`,
   });
 
-  return NextResponse.json({ ok: true, verdict, entry, partial, state, facts: evaluate(state) });
+  return respond({ ok: true, verdict, entry, partial });
 }

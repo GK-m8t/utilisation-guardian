@@ -151,7 +151,7 @@ export function DemoDrawer({
             Words:{" "}
             {llm
               ? llm.provider
-                ? `${prettyModel(llm.model ?? "")} via ${llm.provider}${llm.chain && llm.chain.length > 1 ? ` (fallback: ${llm.chain.slice(1).map((c) => c.provider).join(", ")})` : ""}`
+                ? `${prettyModel(llm.model ?? "")} via ${llm.provider}${llm.chain && llm.chain.length > 1 ? ` · chain: ${llm.chain.map((c) => prettyModel(c.model)).join(" → ")}` : ""}`
                 : "templated (no provider configured)"
               : "checking…"}
             {llm?.probe && (

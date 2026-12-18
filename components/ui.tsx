@@ -57,6 +57,15 @@ export function prettyModel(model: string): string {
   const m = model.split("/").pop() ?? model;
   const llama = m.match(/llama-?(\d+(?:\.\d+)?)-(\d+)b/i);
   if (llama) return `Llama ${llama[1]} ${llama[2]}B`;
+  const oss = m.match(/^gpt-oss-(\d+)b$/i);
+  if (oss) return `GPT-OSS ${oss[1]}B`;
+  if (/^gemini-/i.test(m)) {
+    return m
+      .split("-")
+      .map((w) => (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+      .join(" ")
+      .replace(/Flash Lite/, "Flash-Lite");
+  }
   return m
     .replace(/-(versatile|instruct|latest|preview)$/i, "")
     .split("-")

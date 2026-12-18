@@ -9,13 +9,14 @@ import type { ExplainKind, Explanation, GuardianFacts, LlmSource } from "./types
  * `facts.display`, and a post-generation guard discards any response that
  * contains a number we didn't supply.
  *
- * Provider-agnostic. LLM_PROVIDER picks the first provider; any other
- * provider with a key configured becomes a fallback, tried in order:
- *   "groq"     — Groq (GROQ_API_KEY), default Llama 3.3 70B. Open model, fast.
- *   "gemini"   — Google Gemini (GEMINI_API_KEY), OpenAI-compatible endpoint
- *   "ollama"   — local open model (keyless, offline)
- *   "frontier" — Anthropic (ANTHROPIC_API_KEY) or OpenAI (OPENAI_API_KEY)
- *   unset      — auto: groq if its key is set, then gemini; else template
+ * Provider-agnostic, as an ordered fallback chain (see resolveChain):
+ *   1. Gemini 4 Hydrogen      (GEMINI_API_KEY, OpenAI-compatible endpoint)
+ *   2. Groq GPT-OSS 120B      (GROQ_API_KEY — open-weight, Apache-2.0)
+ *   3. Gemini 3.5 Flash-Lite  (same Gemini key)
+ *   then the deterministic template. Entries without a key are skipped;
+ *   entries that 429 or refuse the model cool down instead of being retried
+ *   on every call. LLM_CHAIN reorders; LLM_PROVIDER=ollama|frontier prepends
+ *   a local / frontier model; LLM_PROVIDER=template forces templates.
  *
  * Production intent: a small self-hosted open model for this high-volume
  * vernacular explanation workload (cost at scale + PII / RBI data
@@ -135,6 +136,12 @@ export interface ProviderMessage {
 
 type Provider = Exclude<LlmSource, "template">;
 
+/** One step of the fallback chain: a provider AND the model to ask. */
+export interface ChainEntry {
+  provider: Provider;
+  model: string;
+}
+
 interface CallOpts {
   maxTokens: number;
   temperature: number;
@@ -142,27 +149,17 @@ interface CallOpts {
   json?: boolean;
 }
 
-const GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile";
-const GEMINI_DEFAULT_MODEL = "gemini-2.5-flash";
+// Current IDs per the official model pages (checked Dec 2026):
+// Groq retired llama-3.3-70b-versatile for free/developer keys (Aug 2026);
+// Google deprecated gemini-2.5-flash and recommends Hydrogen / 3.5 Flash-Lite.
+const GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b";
+const GEMINI_DEFAULT_MODEL = "gemini-4-hydrogen";
+const GEMINI_FALLBACK_DEFAULT = "gemini-3.5-flash-lite";
+
+const PROVIDERS: Provider[] = ["groq", "gemini", "ollama", "frontier"];
 
 function geminiKey(): string | undefined {
   return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-}
-
-/** The model id a provider will use — for provenance labels and diagnostics. */
-export function modelFor(provider: Provider): string {
-  switch (provider) {
-    case "groq":
-      return process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL;
-    case "gemini":
-      return process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL;
-    case "ollama":
-      return process.env.OLLAMA_MODEL || "llama3.2";
-    case "frontier":
-      return process.env.ANTHROPIC_API_KEY
-        ? process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001"
-        : process.env.OPENAI_MODEL || "gpt-4o-mini";
-  }
 }
 
 export function keyPresent(provider: Provider): boolean {
@@ -178,23 +175,101 @@ export function keyPresent(provider: Provider): boolean {
   }
 }
 
-const PROVIDERS: Provider[] = ["groq", "gemini", "ollama", "frontier"];
+function defaultModel(provider: Provider): string {
+  switch (provider) {
+    case "groq":
+      return process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL;
+    case "gemini":
+      return process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL;
+    case "ollama":
+      return process.env.OLLAMA_MODEL || "llama3.2";
+    case "frontier":
+      return process.env.ANTHROPIC_API_KEY
+        ? process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001"
+        : process.env.OPENAI_MODEL || "gpt-4o-mini";
+  }
+}
+
+// ---- cooldowns: don't pay a doomed round trip on every call ----------------
+// Keyed by provider+model, in module memory (per serverless instance).
+
+const cooldownUntil = new Map<string, number>();
+const entryKey = (e: ChainEntry) => `${e.provider}:${e.model}`;
+
+export function cooldownRemainingSec(e: ChainEntry): number {
+  return Math.max(0, Math.ceil(((cooldownUntil.get(entryKey(e)) ?? 0) - Date.now()) / 1000));
+}
+
+class ProviderError extends Error {
+  readonly status?: number;
+  readonly retryAfterSec?: number;
+  constructor(message: string, status?: number, retryAfterSec?: number) {
+    super(message);
+    this.status = status;
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+// 400s that won't fix themselves on retry: model refused/retired, or a bad key
+// (Gemini reports an invalid key as 400 "Please pass a valid API key").
+const UNAVAILABLE = /not (found|available|supported|allowed)|no longer (available|supported)|does not exist|decommission|deprecat|permission|not have access|free tier|valid api key|api key not valid|API_KEY_INVALID/i;
+
+function coolDown(e: ChainEntry, err: unknown): void {
+  if (!(err instanceof ProviderError) || err.status === undefined) return; // timeouts: retry next call
+  let seconds = 0;
+  if (err.status === 429) seconds = err.retryAfterSec ?? 30;
+  else if (err.status === 401 || err.status === 403 || err.status === 404) seconds = 600;
+  else if (err.status === 400 && UNAVAILABLE.test(err.message)) seconds = 600;
+  if (seconds > 0) {
+    cooldownUntil.set(entryKey(e), Date.now() + seconds * 1000);
+    console.warn(`[llm] ${entryKey(e)} cooling down for ${seconds}s`);
+  }
+}
 
 /**
- * Ordered provider chain. An explicit LLM_PROVIDER goes first; every other
- * keyed cloud provider (groq, gemini) follows as a fallback. With nothing
- * set, auto-detect from whichever key exists. Empty chain → template.
+ * The ordered fallback chain. Default:
+ *   Gemini 4 Hydrogen → Groq GPT-OSS 120B → Gemini 3.5 Flash-Lite
+ * Override the order with LLM_CHAIN="gemini:gemini-4-hydrogen,groq:openai/gpt-oss-120b,…".
+ * LLM_PROVIDER=template forces templates; ollama/frontier are prepended.
+ * Entries without a key are dropped; cooling entries too unless asked.
  */
-export function resolveProviders(): Provider[] {
+export function resolveChain(opts: { includeCooling?: boolean } = {}): ChainEntry[] {
   const explicit = process.env.LLM_PROVIDER as LlmSource | undefined;
   if (explicit === "template") return [];
-  const chain: Provider[] = [];
-  if (explicit && PROVIDERS.includes(explicit as Provider)) chain.push(explicit as Provider);
-  for (const p of ["groq", "gemini"] as const) {
-    if (!chain.includes(p) && keyPresent(p)) chain.push(p);
+
+  let entries: ChainEntry[];
+  if (process.env.LLM_CHAIN) {
+    entries = process.env.LLM_CHAIN.split(",")
+      .map((raw) => raw.trim())
+      .filter(Boolean)
+      .map((raw) => {
+        const i = raw.indexOf(":");
+        const provider = (i === -1 ? raw : raw.slice(0, i)) as Provider;
+        const model = i === -1 ? "" : raw.slice(i + 1);
+        return { provider, model: model || (PROVIDERS.includes(provider) ? defaultModel(provider) : "") };
+      })
+      .filter((e) => PROVIDERS.includes(e.provider) && e.model);
+  } else {
+    entries = [
+      { provider: "gemini", model: defaultModel("gemini") },
+      { provider: "groq", model: defaultModel("groq") },
+      { provider: "gemini", model: process.env.GEMINI_FALLBACK_MODEL || GEMINI_FALLBACK_DEFAULT },
+    ];
   }
-  return chain;
+  if (explicit === "ollama" || explicit === "frontier") {
+    entries.unshift({ provider: explicit, model: defaultModel(explicit) });
+  }
+
+  const seen = new Set<string>();
+  return entries.filter((e) => {
+    const k = entryKey(e);
+    if (seen.has(k) || !keyPresent(e.provider)) return false;
+    seen.add(k);
+    return opts.includeCooling || cooldownRemainingSec(e) === 0;
+  });
 }
+
+// ---- provider calls ---------------------------------------------------------
 
 async function callOpenAICompatible(
   url: string,
@@ -202,7 +277,8 @@ async function callOpenAICompatible(
   model: string,
   messages: ProviderMessage[],
   opts: CallOpts,
-  extra: Record<string, unknown> = {}
+  extra: Record<string, unknown> = {},
+  tokensParam: "max_tokens" | "max_completion_tokens" = "max_tokens"
 ): Promise<string> {
   const res = await timedFetch(url, {
     method: "POST",
@@ -210,68 +286,109 @@ async function callOpenAICompatible(
     body: JSON.stringify({
       model,
       messages,
-      max_tokens: opts.maxTokens,
+      [tokensParam]: opts.maxTokens,
       temperature: opts.temperature,
       ...(opts.json ? { response_format: { type: "json_object" } } : {}),
       ...extra,
     }),
   });
   if (!res.ok) {
-    const detail = (await res.text().catch(() => "")).slice(0, 200);
-    throw new Error(`${new URL(url).host} ${res.status}${detail ? `: ${detail}` : ""}`);
+    const detail = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 240);
+    const retryAfter = Number(res.headers.get("retry-after"));
+    throw new ProviderError(
+      `${new URL(url).host} ${res.status}${detail ? `: ${detail}` : ""}`,
+      res.status,
+      Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : undefined
+    );
   }
   const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? "";
+  const choice = data.choices?.[0];
+  const text: string = choice?.message?.content ?? "";
+  if (!text.trim()) {
+    // Reasoning models spend output tokens thinking; if they run out first
+    // the answer is empty. Fail over instead of handing back nothing.
+    throw new Error(
+      choice?.finish_reason === "length"
+        ? `${model}: empty content — reasoning consumed the token budget (finish_reason: length)`
+        : `${model}: empty content (finish_reason: ${choice?.finish_reason ?? "unknown"})`
+    );
+  }
+  return text;
 }
 
-function callGroq(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+function callGroq(model: string, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
   const key = process.env.GROQ_API_KEY;
   if (!key) throw new Error("GROQ_API_KEY missing");
+  // gpt-oss is a reasoning model: keep thinking short and out of the reply.
+  // (Groq: reasoning_effort low|medium|high; include_reasoning drops the
+  // `reasoning` field. reasoning_format is unsupported on gpt-oss.)
+  const extra = model.startsWith("openai/gpt-oss")
+    ? { reasoning_effort: "low", include_reasoning: false }
+    : {};
   return callOpenAICompatible(
     "https://api.groq.com/openai/v1/chat/completions",
     key,
-    modelFor("groq"),
+    model,
     messages,
-    opts
+    opts,
+    extra,
+    "max_completion_tokens"
   );
 }
 
-function callGemini(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+const EFFORTS = ["minimal", "low", "medium", "high"] as const;
+
+/**
+ * Gemini thinking level via the OpenAI-compatible `reasoning_effort`.
+ * 2.5: "none" turns thinking off. Gemini 3/4 can't turn it off; we default
+ * to the lightest level the family supports (Gemini 4 maps minimal → low;
+ * 3.8 Flash and Pro models have no minimal). GEMINI_REASONING_EFFORT
+ * overrides for 3.x/4 — e.g. "medium" to A/B answer quality.
+ */
+function geminiEffort(model: string): string {
+  if (model.startsWith("gemini-2.5")) return "none";
+  const noMinimal = /^gemini-4|^gemini-3\.8|pro/.test(model);
+  const override = process.env.GEMINI_REASONING_EFFORT as (typeof EFFORTS)[number] | undefined;
+  if (override && EFFORTS.includes(override)) {
+    return override === "minimal" && noMinimal ? "low" : override;
+  }
+  return noMinimal ? "low" : "minimal";
+}
+
+function callGemini(model: string, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
   const key = geminiKey();
   if (!key) throw new Error("GEMINI_API_KEY missing");
-  const model = modelFor("gemini");
-  // 2.5-series models think by default; this short-form workload doesn't
-  // need it, and thinking time eats the timeout budget.
-  const extra = model.startsWith("gemini-2.5") ? { reasoning_effort: "none" } : {};
+  // json_object isn't documented for Gemini's OpenAI-compatible endpoint, so
+  // we don't request it; parseModelTurn() extracts the JSON from plain text.
   return callOpenAICompatible(
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     key,
     model,
     messages,
-    opts,
-    extra
+    { ...opts, json: false },
+    { reasoning_effort: geminiEffort(model) }
   );
 }
 
-async function callOllama(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+async function callOllama(model: string, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
   const base = process.env.OLLAMA_BASE_URL || "http://localhost:11434";
   const res = await timedFetch(`${base}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: modelFor("ollama"),
+      model,
       messages,
       stream: false,
       ...(opts.json ? { format: "json" } : {}),
       options: { temperature: opts.temperature, num_predict: opts.maxTokens },
     }),
   });
-  if (!res.ok) throw new Error(`ollama ${res.status}`);
+  if (!res.ok) throw new ProviderError(`ollama ${res.status}`, res.status);
   const data = await res.json();
   return data.message?.content ?? "";
 }
 
-async function callFrontier(messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+async function callFrontier(model: string, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
   if (process.env.ANTHROPIC_API_KEY) {
     // Anthropic takes the system prompt as a top-level param.
     const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
@@ -284,39 +401,33 @@ async function callFrontier(messages: ProviderMessage[], opts: CallOpts): Promis
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: modelFor("frontier"),
+        model,
         max_tokens: opts.maxTokens,
         temperature: opts.temperature,
         system: system || undefined,
         messages: rest,
       }),
     });
-    if (!res.ok) throw new Error(`anthropic ${res.status}`);
+    if (!res.ok) throw new ProviderError(`anthropic ${res.status}`, res.status);
     const data = await res.json();
     return data.content?.[0]?.text ?? "";
   }
   if (process.env.OPENAI_API_KEY) {
-    return callOpenAICompatible(
-      "https://api.openai.com/v1/chat/completions",
-      process.env.OPENAI_API_KEY,
-      modelFor("frontier"),
-      messages,
-      opts
-    );
+    return callOpenAICompatible("https://api.openai.com/v1/chat/completions", process.env.OPENAI_API_KEY, model, messages, opts);
   }
   throw new Error("no frontier key configured");
 }
 
-function callProvider(provider: Provider, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
-  switch (provider) {
+function callEntry(e: ChainEntry, messages: ProviderMessage[], opts: CallOpts): Promise<string> {
+  switch (e.provider) {
     case "groq":
-      return callGroq(messages, opts);
+      return callGroq(e.model, messages, opts);
     case "gemini":
-      return callGemini(messages, opts);
+      return callGemini(e.model, messages, opts);
     case "ollama":
-      return callOllama(messages, opts);
+      return callOllama(e.model, messages, opts);
     case "frontier":
-      return callFrontier(messages, opts);
+      return callFrontier(e.model, messages, opts);
   }
 }
 
@@ -327,10 +438,10 @@ export interface RawChatResult {
 }
 
 /**
- * One raw model call, walking the provider chain until one answers.
+ * One raw model call, walking the chain until an entry answers.
  * Returns null when no provider is configured — callers degrade gracefully
- * (template / canned). Throws only when EVERY configured provider failed.
- * Reasoning <think> blocks are always stripped.
+ * (template / canned). Throws when every configured entry failed or is
+ * cooling down. Reasoning <think> blocks are always stripped.
  */
 export async function rawChat(
   messages: ProviderMessage[],
@@ -338,37 +449,45 @@ export async function rawChat(
   temperature = 0.4,
   json = false
 ): Promise<RawChatResult | null> {
-  const chain = resolveProviders();
-  if (chain.length === 0) return null;
+  const chain = resolveChain();
+  if (chain.length === 0) {
+    if (resolveChain({ includeCooling: true }).length === 0) return null; // nothing configured
+    throw new Error("every configured model is cooling down after errors/rate limits");
+  }
   let lastErr: unknown;
-  for (const provider of chain) {
+  for (const entry of chain) {
     try {
-      const text = await callProvider(provider, messages, { maxTokens, temperature, json });
+      const text = await callEntry(entry, messages, { maxTokens, temperature, json });
       return {
         text: text.replace(/<think>[\s\S]*?<\/think>/g, "").trim(),
-        source: provider,
-        model: modelFor(provider),
+        source: entry.provider,
+        model: entry.model,
       };
     } catch (err) {
       lastErr = err;
-      console.warn(`[llm] ${provider} failed:`, err instanceof Error ? err.message : err);
+      coolDown(entry, err);
+      console.warn(`[llm] ${entryKey(entry)} failed:`, err instanceof Error ? err.message : err);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
-/** One minimal live call to a provider, for /api/llm-status?probe=1. */
-export async function probeProvider(provider: Provider): Promise<{ ok: boolean; detail: string }> {
-  if (!keyPresent(provider)) return { ok: false, detail: `${provider}: key missing` };
+/**
+ * One realistic live call to a chain entry, for /api/llm-status?probe=1.
+ * Uses a reasoning-sized budget: a 5-token probe could "pass" while every
+ * real call came back empty. Ignores cooldowns (that's what it's checking).
+ */
+export async function probeEntry(e: ChainEntry): Promise<{ ok: boolean; detail: string; ms: number }> {
+  const t0 = Date.now();
   try {
-    const text = await callProvider(
-      provider,
-      [{ role: "user", content: "Reply with the single word: ok" }],
-      { maxTokens: 5, temperature: 0 }
-    );
-    return { ok: true, detail: `${provider} responded (${JSON.stringify(text.trim().slice(0, 20))})` };
+    const text = await callEntry(e, [{ role: "user", content: "Reply with the single word: ok" }], {
+      maxTokens: 200,
+      temperature: 0,
+    });
+    return { ok: true, detail: `responded ${JSON.stringify(text.trim().slice(0, 20))}`, ms: Date.now() - t0 };
   } catch (err) {
-    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    coolDown(e, err);
+    return { ok: false, detail: err instanceof Error ? err.message : String(err), ms: Date.now() - t0 };
   }
 }
 
@@ -392,7 +511,7 @@ export async function explain(
   });
 
   try {
-    const result = await rawChat([{ role: "user", content: systemPrompt(facts, kind) }], 300);
+    const result = await rawChat([{ role: "user", content: systemPrompt(facts, kind) }], 800);
     if (!result) return fallback("no-provider");
     const { text, source, model } = result;
     // Guard: empty, rambling, or containing numbers we didn't supply → template.

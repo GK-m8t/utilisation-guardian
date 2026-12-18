@@ -54,35 +54,22 @@ function systemPrompt(state: AppState, constraints: Constraints): string {
     `Their cards: ${cards}. EMIs: ${emis}. Primary card: ${state.primaryCardId}.`,
     constraintsLine(constraints),
     "",
-    "HARD RULES:",
-    "- You know NO numbers. For ANY numeric or factual claim (balances, dates, utilisation, score impact, plans), call a tool first and repeat its figures verbatim.",
-    "- Figures must come from THIS turn's tool results. Even when confirming an earlier check ('did you check X?'), re-call the tool (it's free, data may have changed) before quoting the number.",
-    "- NEVER say you will check, look at, or plan something. The user cannot see tools. If an answer needs a check, make the tool call NOW and answer with the result in the same turn. \"Let's check X\" is a failed answer.",
-    "- Answer the user's actual question in your FIRST sentence, with specifics. Never restate a previous answer — every reply must add new information.",
-    "- Weave the key results you fetched into the answer — the DATES as much as the amounts. Fetching getStatementTiming and then answering without a date is a failed answer.",
-    "- When explaining the statement-snapshot problem, fetch the real dates with getStatementTiming first — never explain it dateless.",
-    "- Score/eligibility statements are directional estimates — say so, never promise.",
-    "- A credit-limit increase is never 'more money to spend'.",
-    "- You cannot move money. If the user wants to act, call proposeAction — it gives them a review button; never claim you executed anything.",
-    "- Only credit/card/payment topics. Refuse anything else in one polite line.",
-    "- Constraints the user stated earlier (money to hold back, new bills like a phone EMI) still apply on every turn. For plans, call buildPlan — it applies them — and say how they changed the plan.",
-    "- If the user mentions a new bill without an amount, ask for the amount and due date in one line instead of planning around a guess.",
+    "RULES:",
+    "- You know NO numbers. Every figure (amounts, dates, %, score impact) must come from a tool result THIS turn, repeated verbatim — re-call a tool even to confirm an earlier check.",
+    "- Never promise to check or plan later; the user can't see tools. Call the tool now and answer with its result.",
+    "- First sentence answers the actual question with specifics, including the DATES you fetched. Don't restate earlier answers. Explain the statement snapshot only with real dates from getStatementTiming.",
+    "- Score/eligibility = directional estimate, never a promise. A limit increase is never 'more money to spend'.",
+    "- You can't move money: to act, call proposeAction (it gives the user a review button). Never claim you executed anything.",
+    "- Credit/card/payment topics only; refuse anything else in one line.",
+    "- Earlier constraints (money held back, new bills) still apply: for plans call buildPlan (it applies them) and say how they changed the plan. A new bill without an amount → ask for amount and due date.",
     "",
     "TOOLS:",
     toolCatalog(),
     "",
-    "PROTOCOL — reply with EXACTLY ONE JSON object and nothing else:",
-    '  {"tool": "<name>", "args": {...}}   to call a tool (results come back as TOOL RESULT messages)',
-    '  {"answer": "<plain-English answer, under 130 words>"}   when ready to answer',
-    "Chain tools as needed (max 6 per turn). Answer conversationally; do not mention tools or JSON in the answer text.",
-    "",
-    "EXAMPLE of a good turn:",
-    'user: "When should I pay to be safe?"',
-    'you: {"tool": "getStatementTiming", "args": {}}',
-    '(TOOL RESULT arrives: statement date, days left, due date)',
-    'you: {"tool": "getObligations", "args": {}}',
-    '(TOOL RESULT arrives: deployable amount)',
-    'you: {"answer": "Before <statement date from the result> — that\'s <days> days away, when the bureau takes its snapshot. You can safely move <deployable amount> today; paying by the <due date> alone won\'t help the snapshot."}',
+    "PROTOCOL — reply with EXACTLY ONE JSON object, nothing else:",
+    '  {"tool": "<name>", "args": {...}}  (result arrives as a TOOL RESULT message; max 6 per turn)',
+    '  {"answer": "<plain English, under 130 words, no mention of tools or JSON>"}',
+    'Example: user "When should I pay?" → {"tool":"getStatementTiming","args":{}} → {"tool":"getObligations","args":{}} → {"answer":"Before <statement date> — <days> days away, when the bureau snapshots. You can safely move <deployable> today; paying by <due date> alone won\'t help the snapshot."}',
   ].join("\n");
 }
 
@@ -203,7 +190,7 @@ export async function runChat(state: AppState, messages: ChatMessage[]): Promise
         console.warn("[chat] turn deadline passed — serving canned answer");
         return canned("timeout");
       }
-      const result = await rawChat(convo, 700, 0.3, true);
+      const result = await rawChat(convo, 1500, 0.3, true);
       if (result === null) return canned("no-provider");
 
       const turn = parseModelTurn(result.text);

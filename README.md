@@ -15,7 +15,7 @@ npm run dev
 
 Open http://localhost:3000. **No API key, no database, no configuration required** — the LLM layer degrades to a deterministic templated explanation, chat degrades to grounded canned answers, and state is held in the browser (there's a "Reset the demo" button in the demo drawer).
 
-For live model words, add one key to `.env.local`: `GROQ_API_KEY` (Llama 3.3 70B on Groq) or `GEMINI_API_KEY`.
+For live model words, add `GEMINI_API_KEY` and/or `GROQ_API_KEY` to `.env.local`.
 
 Two seeded scenarios (switch in Settings):
 - **One card** — George, 24, Bengaluru. HDFC card, ₹60,000 limit, ₹49,200 balance (**82% utilisation**), statement on the 30th, today is the 20th. Bank ₹38,000, of which ₹15,000 is essentials until salary. Score 761.
@@ -66,15 +66,18 @@ Set `LLM_PROVIDER` in `.env.local` (see `.env.example`):
 
 | Provider | Setup | Notes |
 |---|---|---|
-| *(unset, no keys)* | none | Deterministic templated explanation. The app never blocks on a model. |
-| `groq` | `GROQ_API_KEY` | **Recommended for deploys.** Open model (default `llama-3.3-70b-versatile`) on Groq: fast, free tier. Auto-detected when the key is set. |
-| `gemini` | `GEMINI_API_KEY` | Google Gemini via its OpenAI-compatible endpoint (default `gemini-2.5-flash`, override with `GEMINI_MODEL`). |
-| `ollama` | [Install Ollama](https://ollama.com), `ollama pull llama3.2` | Local open model: keyless, offline, free. |
-| `frontier` | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | Frontier API, for comparison. |
+The model layer is an ordered **fallback chain**. Each entry is skipped when its key is missing, and an entry that rate-limits (429) or refuses the model cools down (honouring `retry-after`) instead of being retried on every call:
 
-`LLM_PROVIDER` is optional: with it unset the app uses Groq if `GROQ_API_KEY` is present, else Gemini. With both keys set, the second is an automatic fallback when the first errors or rate-limits. All providers sit behind one interface — any failure or timeout falls back to the grounded template, and the UI says **why** ("words from Llama 3.3 70B via Groq", or "grounded template · model unavailable"). `GET /api/llm-status?probe=1` makes one live call so misconfiguration shows up as a real error.
+| # | Model | Key | Notes |
+|---|---|---|---|
+| 1 | Gemini 4 Hydrogen (`gemini-4-hydrogen`) | `GEMINI_API_KEY` | Primary. Low thinking by default (`GEMINI_REASONING_EFFORT` to change). |
+| 2 | GPT-OSS 120B on Groq (`openai/gpt-oss-120b`) | `GROQ_API_KEY` | Open-weight (Apache-2.0), fast. Groq retired Llama 3.3 70B for free/developer keys in Aug 2026. |
+| 3 | Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`) | `GEMINI_API_KEY` | Cheapest, most available Gemini model. |
+| — | deterministic template | none | The app never blocks on a model. |
 
-Free-tier note: a chat turn makes several model calls (tool chaining), so rapid-fire questions can hit Groq's per-minute token cap. Those turns fall back to the grounded template and are labelled as such; setting a Gemini key as well gives you a fallback.
+Override any model with `GEMINI_MODEL`, `GROQ_MODEL`, `GEMINI_FALLBACK_MODEL`; reorder with `LLM_CHAIN=provider:model,…`. `LLM_PROVIDER=ollama|frontier` prepends a local Ollama or frontier (Anthropic/OpenAI) model; `LLM_PROVIDER=template` forces templates. The UI always names the model that actually answered ("words from Gemini 4 Hydrogen via Gemini", or "grounded template · model unavailable"). `GET /api/llm-status?probe=1` makes one live call to **every** chain entry and reports each one's health and latency.
+
+Free-tier note: a chat turn makes several model calls (tool chaining). Groq's free plan allows 10 requests and 8K tokens per minute for GPT-OSS 120B, and Google's free-tier access to Gemini 4 Hydrogen isn't guaranteed. That is why the chain and the cooldowns exist: a refused or rate-limited model hands over to the next one within the same call.
 
 **Why open-model-first for production:** this workload is high-volume, short-form, vernacular explanation — exactly what a small self-hosted open model does well. At scale, per-call frontier pricing dominates unit economics; and the payloads contain financial PII, where RBI data-localisation expectations make keeping inference in-country and in-house the safer default. A frontier API remains a fallback for rare hard cases only.
 
@@ -113,7 +116,7 @@ Phase-2 integrations live behind `lib/connectors/`, each with the same contract 
 
 ## Deploying
 
-Standard Next.js — deploys to Vercel free tier as-is (`vercel` or import the repo). Set `GROQ_API_KEY` and/or `GEMINI_API_KEY` in the project's environment variables for live words.
+Standard Next.js — deploys to Vercel free tier as-is (`vercel` or import the repo). Set `GEMINI_API_KEY` and/or `GROQ_API_KEY` in the project's environment variables for live words, then redeploy.
 
 **State is client-carried.** Serverless instances share no memory, so the browser holds the demo snapshot (localStorage) and sends it with every API call; each route runs inside a request scope (`runWithState()` in `lib/store.ts`, AsyncLocalStorage) and returns the updated snapshot. Every visitor gets their own demo, and progress survives cold starts and instance hops. The policy gate still runs server-side on every action, and consent is per request, never read from the snapshot.
 

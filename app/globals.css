@@ -133,6 +133,25 @@ body {
   opacity: 0.45;
   cursor: not-allowed;
 }
+/* A busy gold button keeps its gold: layer the shimmer OVER the gradient.
+   (Plain .pending sets background-image, which would replace .btn-gold's
+   gradient and leave dark text on a transparent button.) */
+.btn-gold.pending {
+  background-image:
+    linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, 0.28) 50%, transparent 70%),
+    linear-gradient(160deg, var(--color-gold-bright), var(--color-gold) 60%, #c39a4e);
+  background-size: 200% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  animation: shimmer-gold 1.1s linear infinite;
+}
+@keyframes shimmer-gold {
+  from {
+    background-position: -200% 0, 0 0;
+  }
+  to {
+    background-position: 200% 0, 0 0;
+  }
+}
 /* a button that is busy, not unavailable: keep its label readable */
 .btn-gold.pending:disabled {
   opacity: 0.9;
@@ -266,6 +285,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .rise,
   .pending,
+  .btn-gold.pending,
   .pulse-dot,
   .sheet-up,
   .fade-in,

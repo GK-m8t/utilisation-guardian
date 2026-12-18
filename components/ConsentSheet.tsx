@@ -13,11 +13,15 @@ import type { PolicyVerdict } from "@/lib/types";
  * visible exactly where the user acted.
  */
 export function ConsentSheet() {
-  const { state, facts, sheet, closeSheet, paydown, limitIncrease } = useGuardian();
+  const { state, facts, sheet, closeSheet, paydown, limitIncrease, paymentRail } = useGuardian();
   const router = useRouter();
   const [phase, setPhase] = useState<"idle" | "working" | "done">("idle");
   const [denied, setDenied] = useState<PolicyVerdict | null>(null);
-  const [result, setResult] = useState<{ before: number; after: number } | null>(null);
+  const [result, setResult] = useState<{
+    before: number;
+    after: number;
+    receipt?: { provider: "razorpay-test" | "simulated"; id: string };
+  } | null>(null);
 
   if (!state || !facts || !sheet) return null;
 
@@ -34,7 +38,7 @@ export function ConsentSheet() {
     setPhase("working");
     const res = await paydown(amount, true, "user");
     if (res.ok && res.entry) {
-      setResult({ before: res.entry.before ?? 0, after: res.entry.after ?? 0 });
+      setResult({ before: res.entry.before ?? 0, after: res.entry.after ?? 0, receipt: res.entry.receipt });
       setPhase("done");
     } else {
       setDenied(res.verdict);
@@ -86,6 +90,16 @@ export function ConsentSheet() {
                 Done before the {facts.statementDate} snapshot.
                 {facts.splitRequired && ` ${facts.display.shortfall} rides with your due payment.`}
               </p>
+              {result.receipt && (
+                <p className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-(--hairline) px-1.5 py-0.5 font-mono text-[10.5px] text-faint">
+                  <span
+                    aria-hidden
+                    className="inline-block h-1.5 w-1.5 rounded-full"
+                    style={{ background: result.receipt.provider === "razorpay-test" ? "var(--color-sage)" : "var(--color-faint)" }}
+                  />
+                  {result.receipt.provider === "razorpay-test" ? "Razorpay test order" : "simulated receipt"} · {result.receipt.id}
+                </p>
+              )}
             </>
           ) : (
             <>
@@ -138,9 +152,12 @@ export function ConsentSheet() {
 
   return (
     <Sheet open onClose={close} label="Confirm the paydown">
-      <div className="flex items-baseline justify-between">
-        <h2 className="serif text-[20px] text-cream">Move to your card</h2>
-        <p className="figure text-[26px] text-gold">{amountLabel}</p>
+      <div className="flex items-baseline justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="serif text-[20px] text-cream">Move to your card</h2>
+          <TestModeTag rail={paymentRail} />
+        </div>
+        <p className="figure shrink-0 text-[26px] text-gold">{amountLabel}</p>
       </div>
 
       {/* the split, compact */}
@@ -164,7 +181,7 @@ export function ConsentSheet() {
           <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="var(--color-sage)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
             <path d="M6 1.5 10 3v3c0 2.5-1.7 4-4 4.5C3.7 10 2 8.5 2 6V3l4-1.5Z" />
           </svg>
-          {facts.display.safetyBuffer} cushion stays untouched · every move is logged
+          {facts.display.safetyBuffer} cushion stays untouched · every move is logged · no real money moves
         </p>
       </div>
 
@@ -196,6 +213,27 @@ export function ConsentSheet() {
         </div>
       )}
     </Sheet>
+  );
+}
+
+/** Sandbox badge: the demo must never look like it moves real money. */
+function TestModeTag({ rail }: { rail: "razorpay-test" | "simulated" | null }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10.5px]"
+      style={{
+        borderColor: "color-mix(in srgb, var(--color-sage) 35%, transparent)",
+        color: "var(--color-sage)",
+      }}
+      title={
+        rail === "razorpay-test"
+          ? "Each move creates a Razorpay test-mode order. No real money moves."
+          : "Payments are simulated. No real money moves."
+      }
+    >
+      <span aria-hidden className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "var(--color-sage)" }} />
+      Test mode{rail === "razorpay-test" ? " · Razorpay" : rail === "simulated" ? " · simulated" : ""}
+    </span>
   );
 }
 

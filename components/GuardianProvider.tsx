@@ -25,6 +25,8 @@ import type {
 
 const STORAGE_KEY = "guardian-state";
 
+export type PaymentRail = "razorpay-test" | "simulated";
+
 interface ActionResult {
   ok: boolean;
   verdict: PolicyVerdict;
@@ -39,6 +41,8 @@ interface GuardianContextValue {
   lastVerdict: PolicyVerdict | null;
   /** entry of the most recent successful action in this session */
   justActed: ActionLogEntry | null;
+  /** which sandbox payment rail the server is on (never live money) */
+  paymentRail: PaymentRail | null;
   /** provenance of the last words shown (explanation or chat answer) */
   lastSource: LlmSource | "canned" | null;
   lastModel: string | null;
@@ -99,6 +103,7 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
   const [justActed, setJustActed] = useState<ActionLogEntry | null>(null);
   const [lastSource, setLastSource] = useState<LlmSource | "canned" | null>(null);
   const [lastModel, setLastModel] = useState<string | null>(null);
+  const [paymentRail, setPaymentRail] = useState<PaymentRail | null>(null);
   const [lastFallback, setLastFallback] = useState<LlmFallback | null>(null);
   const [autoActed, setAutoActed] = useState(false);
   const [lastChatTrace, setLastChatTrace] = useState<ToolTrace[] | null>(null);
@@ -118,7 +123,8 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
    * never revert a write. `force` is for hydration and resets.
    */
   const apply = useCallback(
-    (data: { state?: AppState; facts?: GuardianFacts }, force = false) => {
+    (data: { state?: AppState; facts?: GuardianFacts; rail?: PaymentRail }, force = false) => {
+      if (data?.rail) setPaymentRail(data.rail);
       if (!data?.state) return;
       const current = stateRef.current;
       if (!force && current && data.state.rev < current.rev) return;
@@ -321,6 +327,7 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       justActed,
       lastSource,
       lastModel,
+      paymentRail,
       lastFallback,
       autoActed,
       refresh,
@@ -345,6 +352,7 @@ export function GuardianProvider({ children }: { children: React.ReactNode }) {
       justActed,
       lastSource,
       lastModel,
+      paymentRail,
       lastFallback,
       autoActed,
       refresh,

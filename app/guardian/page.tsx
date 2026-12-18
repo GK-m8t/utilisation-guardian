@@ -62,14 +62,12 @@ export default function GuardianPage() {
         {[
           { k: "On the card", v: facts.display.balance },
           { k: "Safe line", v: facts.display.targetBalance30 },
-          { k: "At stake", v: facts.scoreImpactBand.replace(" pts", ""), note: "pts, est." },
+          { k: "At stake", v: facts.scoreImpactBand.replace(" pts", ""), note: "pts · estimate" },
         ].map((s) => (
           <div key={s.k} className="rounded-2xl border border-(--hairline) px-3 py-2.5">
             <p className="text-[11px] text-faint">{s.k}</p>
-            <p className="figure mt-0.5 text-[16px] leading-tight text-cream">
-              {s.v}
-              {s.note && <span className="ml-1 text-[10px] italic text-faint">{s.note}</span>}
-            </p>
+            <p className="figure mt-0.5 whitespace-nowrap text-[16px] leading-tight text-cream">{s.v}</p>
+            {s.note && <p className="text-[10px] italic leading-tight text-faint">{s.note}</p>}
           </div>
         ))}
       </section>

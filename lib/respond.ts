@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { evaluate } from "./rulesEngine";
 import { getState, runWithState } from "./store";
+import { paymentProviderLabel } from "./connectors/payment";
 
 /**
  * Route glue for the client-carried state (see lib/store.ts).
@@ -24,5 +25,7 @@ export async function withState(
 
 export function respond(data: Record<string, unknown>, init?: { status?: number }): NextResponse {
   const state = getState();
-  return NextResponse.json({ ...data, state, facts: evaluate(state) }, init);
+  // `rail` tells the UI which payment rail is live, so the consent sheet can
+  // say "Test mode · Razorpay" vs "simulated" — never implying real money.
+  return NextResponse.json({ ...data, state, facts: evaluate(state), rail: paymentProviderLabel() }, init);
 }

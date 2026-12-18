@@ -45,28 +45,15 @@ html {
   color-scheme: dark; /* dark native scrollbars and form controls */
 }
 
-/* the phone frame's scroll area: thin, dark, never a white gutter */
-.phone-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: var(--hairline-strong) transparent;
+/* Scroll areas inside the mock phone: scrollable by wheel, trackpad, touch
+   and keyboard, but no visible bar at any width — real phones don't show one. */
+.phone-scroll,
+.no-scrollbar {
+  scrollbar-width: none;
 }
-.phone-scroll::-webkit-scrollbar {
-  width: 6px;
-}
-.phone-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-.phone-scroll::-webkit-scrollbar-thumb {
-  background: var(--hairline-strong);
-  border-radius: 999px;
-}
-@media (max-width: 639px) {
-  .phone-scroll {
-    scrollbar-width: none;
-  }
-  .phone-scroll::-webkit-scrollbar {
-    display: none;
-  }
+.phone-scroll::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 body {

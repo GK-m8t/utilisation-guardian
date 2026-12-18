@@ -15,18 +15,36 @@ interface Turn {
   actionProposal?: ActionProposal;
 }
 
-const SUGGESTIONS_SIMPLE = [
-  "I pay in full every month — why does this matter?",
-  "I need ₹10,000 for rent — re-plan?",
-  "Will paying this down help me get a loan next month?",
-  "Is it bad to just pay the minimum?",
-];
+/**
+ * Suggestion chips. `asked` matches ANY wording of the same question, so a
+ * chip disappears once the user (or a handoff like the Guardian page's
+ * "Why does this matter if I pay in full?") has asked it in other words.
+ */
+interface Suggestion {
+  text: string;
+  asked: RegExp;
+}
 
-const SUGGESTIONS_MESSY = [
-  "Which card should I pay first?",
-  "Can I skip the card and just pay my EMI?",
-  "I need ₹10,000 for rent — re-plan?",
-];
+const PAY_IN_FULL: Suggestion = {
+  text: "I pay in full every month — why does this matter?",
+  asked: /pay(ing)? in full|why does (this|it) matter|already pay/i,
+};
+const RENT: Suggestion = { text: "I need ₹10,000 for rent — re-plan?", asked: /\brent\b|re-?plan/i };
+const LOAN: Suggestion = {
+  text: "Will paying this down help me get a loan next month?",
+  asked: /loan|eligib|borrow/i,
+};
+const MINIMUM: Suggestion = { text: "Is it bad to just pay the minimum?", asked: /minimum|min(imum)? due/i };
+const WHICH_CARD: Suggestion = { text: "Which card should I pay first?", asked: /which card|pay first|priorit/i };
+const SKIP_EMI: Suggestion = {
+  text: "Can I skip the card and just pay my EMI?",
+  asked: /skip|just pay (my )?emi/i,
+};
+
+const SUGGESTIONS_SIMPLE = [PAY_IN_FULL, RENT, LOAN, MINIMUM];
+const SUGGESTIONS_MESSY = [WHICH_CARD, SKIP_EMI, RENT];
+/** chips are a starting aid: gone after this many questions either way */
+const MAX_SUGGESTION_TURNS = 3;
 
 function TraceLine({ trace }: { trace: ToolTrace[] }) {
   const [open, setOpen] = useState(false);
@@ -130,7 +148,11 @@ export default function ChatPage() {
 
   if (loading || !state) return null;
 
-  const suggestions = state.scenario === "messy" ? SUGGESTIONS_MESSY : SUGGESTIONS_SIMPLE;
+  const asked = turns.filter((t) => t.role === "user").map((t) => t.content);
+  const suggestions = (state.scenario === "messy" ? SUGGESTIONS_MESSY : SUGGESTIONS_SIMPLE).filter(
+    (sg) => !asked.some((q) => sg.asked.test(q))
+  );
+  const showSuggestions = suggestions.length > 0 && asked.length < MAX_SUGGESTION_TURNS;
 
   async function send(text: string) {
     const q = text.trim();
@@ -245,9 +267,9 @@ export default function ChatPage() {
             "linear-gradient(to top, var(--color-ink-2) 78%, transparent)",
         }}
       >
-        {turns.length < 3 && (
-          <div className="-mx-5 flex gap-1.5 overflow-x-auto px-5 pb-0.5 [scrollbar-width:none]">
-            {suggestions.map((s) => (
+        {showSuggestions && (
+          <div className="no-scrollbar -mx-5 flex gap-1.5 overflow-x-auto px-5 pb-0.5">
+            {suggestions.map(({ text: s }) => (
               <button
                 key={s}
                 onClick={() => send(s)}
